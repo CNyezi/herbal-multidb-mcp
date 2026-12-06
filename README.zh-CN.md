@@ -12,6 +12,7 @@
 - **默认只读** — 通过 AST 解析验证 SQL，仅允许 `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN`。可按连接设置 `allowWrite: true` 开启写操作（DROP/TRUNCATE 始终禁止）
 - **多数据库** — 一个进程同时支持 MySQL、PostgreSQL、ClickHouse、Redis、MongoDB
 - **TLS/SSL 支持** — MySQL、PostgreSQL、ClickHouse、Redis 均支持 `tls: true`，默认校验证书，需要跳过校验时显式设置 `tlsRejectUnauthorized: false`
+- **SSH 隧道支持** — 所有数据库类型（MySQL、PostgreSQL、ClickHouse、Redis、MongoDB）均支持通过系统 `ssh` 建立本地端口转发，自动复用 `~/.ssh/config`、`ssh-agent` 与 `known_hosts`，支持透传 `-o Key=Value` 选项及断线自动重建
 - **连接继承** — 定义基础连接，其他库继承 host/port/user/password
 - **环境变量插值** — 配置中使用 `${VAR}` 或 `${VAR:-默认值}`
 - **跨机器通用** — 一份配置文件，不同机器填不同值
@@ -122,7 +123,20 @@ projects:
         tls: true                     # mysql/postgres/clickhouse/redis — 启用 TLS/传输加密（如 AWS RDS、ElastiCache）
         tlsRejectUnauthorized: false  # 默认 true（校验证书）— 设为 false 跳过证书校验
         inherit: <其他连接名>          # 继承另一个连接的字段
+        ssh:                          # 可选 — 先通过系统 `ssh -N -L` 建立本地端口转发再连库
+          host: <主机名或 ~/.ssh/config 别名>   # 必填
+          user: <SSH 用户名>                    # 可选
+          port: 22                              # 可选
+          identityFile: ~/.ssh/id_ed25519       # 可选，支持 ~ 展开
+          options:                              # 可选，原样作为 -o Key=Value 透传（不允许空白和换行）
+            - "BindInterface=en0"
 ```
+
+配置 `ssh` 时的说明：
+- 连接上的 `host` 和 `port` 是从 SSH 服务器那一侧看到的数据库地址（例如 `127.0.0.1:23001`）。
+- 服务直接调用系统 `ssh`（可通过环境变量 `HERBAL_MULTIDB_SSH_BIN` 覆盖），默认附带 `ExitOnForwardFailure=yes`、`BatchMode=yes`、`ServerAliveInterval=30`、`ServerAliveCountMax=3`，自动沿用 `~/.ssh/config`、`ssh-agent` 和 `known_hosts`。
+- 隧道按连接缓存复用；SSH 进程意外退出后，下次查询会自动重建隧道和对应驱动连接池；MCP 进程退出时会自动清理所有 SSH 子进程。
+- 若同时开启 `tls: true` 且原 `host` 为域名，会保留原域名作为 TLS 校验主机名（SNI / 证书校验）。
 
 环境变量在加载时插值：
 - `${VAR}` — 替换为 `VAR` 的值

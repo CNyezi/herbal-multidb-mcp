@@ -49,3 +49,17 @@ projects:
         user: readonly
         password: ${MYAPP_CH_PASS}
         # tls: true   # use https (port 8443 typically) for managed ClickHouse
+      private-pg:
+        type: postgres
+        host: 127.0.0.1                 # DB address as seen from the SSH server side
+        port: 23001
+        database: prod_db
+        user: readonly
+        password: ${MYAPP_PRIVATE_PG_PASS}
+        ssh:
+          host: bastion                 # hostname, IP, or alias from ~/.ssh/config
+          # user: ubuntu                # optional
+          # port: 22                    # optional
+          # identityFile: ~/.ssh/id_ed25519  # optional, supports ~ expansion
+          # options:                    # optional, passed as -o Key=Value (no whitespace)
+          #   - "BindInterface=en0"

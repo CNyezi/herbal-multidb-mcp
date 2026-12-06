@@ -11,7 +11,14 @@ function getPool(key: string, config: ConnectionConfig): mysql.Pool {
       database: config.database,
       user: config.user,
       password: config.password,
-      ssl: config.tls ? { rejectUnauthorized: config.tlsRejectUnauthorized ?? true } : undefined,
+      // When connecting via an SSH tunnel, config.host is rewritten to 127.0.0.1,
+      // so tlsServername preserves the original remote hostname for TLS SNI and cert verification.
+      ssl: config.tls
+        ? {
+            rejectUnauthorized: config.tlsRejectUnauthorized ?? true,
+            ...(config.tlsServername ? { servername: config.tlsServername } : {}),
+          }
+        : undefined,
       connectionLimit: 3,
       connectTimeout: 5000,
     }));
@@ -40,6 +47,17 @@ export async function describeTableMysql(key: string, config: ConnectionConfig, 
     throw new Error(`Invalid table name: ${table}`);
   }
   return queryMysql(key, config, `DESCRIBE \`${table}\``);
+}
+
+export async function closeMysqlPool(key: string): Promise<void> {
+  const pool = pools.get(key);
+  if (!pool) return;
+  pools.delete(key);
+  try {
+    await pool.end();
+  } catch {
+    // Ignore teardown errors on pools backed by a dropped SSH tunnel
+  }
 }
 
 export async function closeMysqlPools(): Promise<void> {

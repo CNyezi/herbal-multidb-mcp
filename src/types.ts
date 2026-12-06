@@ -1,5 +1,13 @@
 export type DbType = "mysql" | "postgres" | "redis" | "mongo" | "clickhouse";
 
+export interface SshConfig {
+  host: string;
+  user?: string;
+  port?: number;
+  identityFile?: string;
+  options?: string[];
+}
+
 export interface ConnectionConfig {
   type: DbType;
   host: string;
@@ -13,6 +21,9 @@ export interface ConnectionConfig {
   allowWrite?: boolean; // default false — set true to allow INSERT/UPDATE/DELETE etc.
   tls?: boolean; // enable TLS/in-transit encryption — honored by mysql, postgres, redis, clickhouse
   tlsRejectUnauthorized?: boolean; // default true (verified); set false to skip cert verification (e.g. managed DBs without a usable CA chain)
+  ssh?: SshConfig; // optional SSH local port-forwarding tunnel via system `ssh`
+  /** Internal: original remote hostname preserved for TLS SNI / cert verification when connecting through an SSH tunnel. */
+  tlsServername?: string;
 }
 
 export interface ProjectConfig {

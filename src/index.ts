@@ -89,6 +89,7 @@ const server = new McpServer(
       ``,
       `Redis: read-only by default (GET, HGETALL, KEYS, PING, etc). With allowWrite: true, also allows SET, DEL, HSET, etc. FLUSHDB/FLUSHALL always blocked.`,
       `MongoDB: read-only (find) by default. With allowWrite: true, use mongo_write tool for insertOne/updateOne/updateMany/deleteOne/deleteMany.`,
+      `SSH tunnel: any connection (mysql/postgres/clickhouse/redis/mongo) supports an optional "ssh" block (host, user, port, identityFile, options) to forward through system ssh.`,
     ].join("\n"),
   },
 );
@@ -309,11 +310,40 @@ async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
 
-  process.on("SIGINT", async () => {
-    await closeAll();
-    await server.close();
-    process.exit(0);
+  let shuttingDown = false;
+  const shutdown = async (exitCode = 0) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      await closeAll();
+    } catch {
+      // best-effort cleanup
+    }
+    try {
+      await server.close();
+    } catch {
+      // best-effort cleanup
+    }
+    process.exit(exitCode);
+  };
+
+  process.on("SIGINT", () => {
+    void shutdown(0);
   });
+  process.on("SIGTERM", () => {
+    void shutdown(0);
+  });
+  process.stdin.on("end", () => {
+    void shutdown(0);
+  });
+  process.stdin.on("close", () => {
+    void shutdown(0);
+  });
+  const prevOnClose = transport.onclose;
+  transport.onclose = () => {
+    prevOnClose?.();
+    void shutdown(0);
+  };
 }
 
 main().catch((e) => {

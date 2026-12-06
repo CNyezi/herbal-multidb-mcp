@@ -88,6 +88,17 @@ export async function listCollectionsMongo(key: string, config: ConnectionConfig
   return collections.map((c) => c.name);
 }
 
+export async function closeMongoClient(key: string): Promise<void> {
+  const client = clients.get(key);
+  if (!client) return;
+  clients.delete(key);
+  try {
+    await client.close();
+  } catch {
+    // Ignore teardown errors on clients backed by a dropped SSH tunnel
+  }
+}
+
 export async function closeMongoClients(): Promise<void> {
   for (const client of clients.values()) {
     await client.close();

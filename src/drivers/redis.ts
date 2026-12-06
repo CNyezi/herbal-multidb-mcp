@@ -12,7 +12,16 @@ function getClient(key: string, config: ConnectionConfig): Redis {
       db: config.database ? parseInt(config.database, 10) : 0,
       connectTimeout: 5000,
       lazyConnect: true,
-      ...(config.tls ? { tls: { rejectUnauthorized: config.tlsRejectUnauthorized ?? true } } : {}),
+      // When connecting via an SSH tunnel, config.host is rewritten to 127.0.0.1,
+      // so tlsServername preserves the original remote hostname for TLS SNI and cert verification.
+      ...(config.tls
+        ? {
+            tls: {
+              rejectUnauthorized: config.tlsRejectUnauthorized ?? true,
+              ...(config.tlsServername ? { servername: config.tlsServername } : {}),
+            },
+          }
+        : {}),
     }));
   }
   return clients.get(key)!;
@@ -135,6 +144,17 @@ export async function queryRedis(key: string, config: ConnectionConfig, command:
     return { columns: ["index", "value"], rows, rowCount: rows.length };
   }
   return { columns: ["value"], rows: [{ value: result }], rowCount: 1 };
+}
+
+export async function closeRedisClient(key: string): Promise<void> {
+  const client = clients.get(key);
+  if (!client) return;
+  clients.delete(key);
+  try {
+    client.disconnect();
+  } catch {
+    // Ignore teardown errors on clients backed by a dropped SSH tunnel
+  }
 }
 
 export async function closeRedisClients(): Promise<void> {

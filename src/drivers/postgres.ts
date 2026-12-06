@@ -11,7 +11,14 @@ function getPool(key: string, config: ConnectionConfig): pg.Pool {
       database: config.database,
       user: config.user,
       password: config.password,
-      ssl: config.tls ? { rejectUnauthorized: config.tlsRejectUnauthorized ?? true } : undefined,
+      // When connecting via an SSH tunnel, config.host is rewritten to 127.0.0.1,
+      // so tlsServername preserves the original remote hostname for TLS SNI and cert verification.
+      ssl: config.tls
+        ? {
+            rejectUnauthorized: config.tlsRejectUnauthorized ?? true,
+            ...(config.tlsServername ? { servername: config.tlsServername } : {}),
+          }
+        : undefined,
       max: 3,
       connectionTimeoutMillis: 5000,
     }));
@@ -46,6 +53,17 @@ export async function describeTablePostgres(key: string, config: ConnectionConfi
      WHERE table_schema = 'public' AND table_name = '${table}'
      ORDER BY ordinal_position`
   );
+}
+
+export async function closePostgresPool(key: string): Promise<void> {
+  const pool = pools.get(key);
+  if (!pool) return;
+  pools.delete(key);
+  try {
+    await pool.end();
+  } catch {
+    // Ignore teardown errors on pools backed by a dropped SSH tunnel
+  }
 }
 
 export async function closePostgresPools(): Promise<void> {

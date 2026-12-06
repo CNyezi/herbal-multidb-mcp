@@ -14,12 +14,14 @@
 ```
 src/
 ├── index.ts              # MCP server entry + 8 tool registrations
-├── config.ts             # YAML config loading, env var interpolation, inherit resolution
+├── config.ts             # YAML config loading, env var interpolation, inherit resolution, ssh validation
 ├── sql-guard.ts          # SQL validation (AST + regex fallback, allowWrite support)
-├── connection-pool.ts    # Unified dispatcher routing by db type
+├── ssh-tunnel.ts         # System `ssh -N -L` local port forwarding, caching, rebuild, cleanup
+├── connection-pool.ts    # Unified dispatcher routing by db type (resolves SSH tunnels + TLS servername)
 ├── drivers/
 │   ├── mysql.ts          # MySQL pool + query/list/describe
 │   ├── postgres.ts       # PostgreSQL pool + query/list/describe
+│   ├── clickhouse.ts     # ClickHouse client + query/list/describe
 │   ├── redis.ts          # Redis client, read/write command allowlists
 │   └── mongo.ts          # MongoDB client, find + write ops
 └── types.ts              # Shared type definitions
@@ -64,3 +66,4 @@ git push --follow-tags   # pushes code + tag → CI auto-publishes to npm
 - **Single config file** — no separate secrets file, passwords go directly in `config.yaml` (chmod 600).
 - **Auto-select project** — when only one project configured, no need to specify project name.
 - **ESM + CJS compat** — `node-sql-parser` is CJS, imported via `import pkg from "node-sql-parser"` pattern.
+- **SSH tunnel via system `ssh`** — optional per-connection `ssh` block (`host`, `user`, `port`, `identityFile`, `options`) spawns system `ssh` (overridable via `HERBAL_MULTIDB_SSH_BIN`) using `spawn` with argv array (no shell), reuses `~/.ssh/config` and `ssh-agent`, caches per connection key, rebuilds tunnel + driver pool on unexpected exit, and kills all child processes on MCP shutdown/exit.

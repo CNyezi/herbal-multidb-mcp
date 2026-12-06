@@ -12,6 +12,7 @@ Works with any MCP-compatible client: Claude Code, Cursor, Windsurf, Cline, Cont
 - **Read-only by default** — SQL validated via AST parsing; only `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN` allowed. Set `allowWrite: true` per connection to enable writes (DROP/TRUNCATE always blocked)
 - **Multi-database** — MySQL, PostgreSQL, ClickHouse, Redis, MongoDB in one server process
 - **TLS/SSL support** — MySQL, PostgreSQL, ClickHouse, and Redis all support `tls: true` for managed/cloud databases; verified by default, with an explicit `tlsRejectUnauthorized: false` opt-out
+- **SSH tunnel support** — any connection (`mysql`, `postgres`, `clickhouse`, `redis`, `mongo`) can tunnel through system `ssh` (reusing `~/.ssh/config`, `ssh-agent`, and `known_hosts`), with arbitrary `-o Key=Value` options and automatic tunnel rebuild on disconnect
 - **Connection inheritance** — define a base connection and inherit host/port/user/password for other databases
 - **Environment variable interpolation** — use `${VAR}` or `${VAR:-default}` in config
 - **Cross-machine portable** — one config file, different values per machine
@@ -122,7 +123,20 @@ projects:
         tls: true                     # mysql/postgres/clickhouse/redis — enable TLS/in-transit encryption (e.g. AWS RDS, ElastiCache)
         tlsRejectUnauthorized: false  # default true (verified) — set false to skip cert verification
         inherit: <other-connection>   # inherit fields from another connection
+        ssh:                          # optional — forward through system `ssh -N -L` before connecting
+          host: <host or ~/.ssh/config alias>   # required
+          user: <ssh username>                  # optional
+          port: 22                              # optional
+          identityFile: ~/.ssh/id_ed25519       # optional, supports ~ expansion
+          options:                              # optional, passed as -o Key=Value (no whitespace/newlines)
+            - "BindInterface=en0"
 ```
+
+When `ssh` is configured:
+- `host` and `port` on the connection specify the database address as seen from the SSH server side (e.g. `127.0.0.1:23001`).
+- The server spawns system `ssh` (overridable via `HERBAL_MULTIDB_SSH_BIN`) with `ExitOnForwardFailure=yes`, `BatchMode=yes`, `ServerAliveInterval=30`, and `ServerAliveCountMax=3`, so `~/.ssh/config`, `ssh-agent`, and `known_hosts` work automatically.
+- Tunnels are cached per connection, automatically rebuilt (along with the driver pool) if the SSH process exits, and cleaned up when the MCP process exits.
+- If `tls: true` is also enabled and `host` is a hostname, the original hostname is preserved as the TLS `servername` (SNI and certificate verification).
 
 Environment variables are interpolated at load time:
 - `${VAR}` — replaced with the value of `VAR`

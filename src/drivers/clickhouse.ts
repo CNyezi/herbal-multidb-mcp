@@ -8,14 +8,23 @@ let clients = new Map<string, ClickHouseClient>();
 function getClient(key: string, config: ConnectionConfig): ClickHouseClient {
   if (!clients.has(key)) {
     const protocol = config.tls ? "https" : "http";
+    // When connecting via an SSH tunnel, config.host is rewritten to 127.0.0.1,
+    // so tlsServername preserves the original remote hostname for TLS SNI and cert verification.
+    const needsCustomAgent =
+      config.tls && (config.tlsRejectUnauthorized === false || Boolean(config.tlsServername));
     clients.set(key, createClient({
       url: `${protocol}://${config.host}:${config.port}`,
       username: config.user,
       password: config.password,
       database: config.database,
       request_timeout: 5000,
-      ...(config.tls && config.tlsRejectUnauthorized === false
-        ? { http_agent: new https.Agent({ rejectUnauthorized: false }) }
+      ...(needsCustomAgent
+        ? {
+            http_agent: new https.Agent({
+              rejectUnauthorized: config.tlsRejectUnauthorized ?? true,
+              ...(config.tlsServername ? { servername: config.tlsServername } : {}),
+            }),
+          }
         : {}),
     }));
   }
@@ -43,6 +52,17 @@ export async function describeTableClickHouse(key: string, config: ConnectionCon
     throw new Error(`Invalid table name: ${table}`);
   }
   return queryClickHouse(key, config, `DESCRIBE TABLE \`${table}\``);
+}
+
+export async function closeClickHousePool(key: string): Promise<void> {
+  const client = clients.get(key);
+  if (!client) return;
+  clients.delete(key);
+  try {
+    await client.close();
+  } catch {
+    // Ignore teardown errors on clients backed by a dropped SSH tunnel
+  }
 }
 
 export async function closeClickHousePools(): Promise<void> {
