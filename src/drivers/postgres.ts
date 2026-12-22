@@ -26,9 +26,86 @@ function getPool(key: string, config: ConnectionConfig): pg.Pool {
   return pools.get(key)!;
 }
 
+function isRecoverablePgServerError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const e = err as { code?: unknown; severity?: unknown };
+  if (e.severity !== "ERROR" || typeof e.code !== "string") return false;
+  return !e.code.startsWith("08") && !e.code.startsWith("57P");
+}
+
+async function runReadOnlyQuery(pool: pg.Pool, sql: string): Promise<pg.QueryResult> {
+  const client = await pool.connect();
+  let destroy = false;
+  let clientErrored = false;
+  let clientError: unknown;
+  let inTransaction = false;
+
+  const onError = (err: unknown) => {
+    if (!clientErrored) {
+      clientErrored = true;
+      clientError = err;
+    }
+    destroy = true;
+  };
+
+  if (typeof client.on === "function") {
+    client.on("error", onError);
+  }
+
+  let queryResult: pg.QueryResult | undefined;
+  let queryError: unknown;
+  let hasQueryError = false;
+  let rollbackError: unknown;
+  let hasRollbackError = false;
+
+  try {
+    try {
+      await client.query("BEGIN READ ONLY");
+      inTransaction = true;
+      queryResult = await client.query(sql);
+    } catch (err) {
+      hasQueryError = true;
+      queryError = err;
+      if (!inTransaction || !isRecoverablePgServerError(err)) {
+        destroy = true;
+      }
+    }
+
+    if (inTransaction && !clientErrored && !destroy) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (err) {
+        destroy = true;
+        hasRollbackError = true;
+        rollbackError = err;
+      }
+    } else if (!inTransaction) {
+      destroy = true;
+    }
+  } finally {
+    if (typeof client.removeListener === "function") {
+      client.removeListener("error", onError);
+    }
+    client.release(destroy ? true : undefined);
+  }
+
+  if (hasQueryError) {
+    throw queryError;
+  }
+  if (clientErrored) {
+    throw clientError;
+  }
+  if (hasRollbackError) {
+    throw rollbackError;
+  }
+  return queryResult!;
+}
+
 export async function queryPostgres(key: string, config: ConnectionConfig, sql: string): Promise<QueryResult> {
   const pool = getPool(key, config);
-  const result = await pool.query(sql);
+  const result = config.allowWrite
+    ? await pool.query(sql)
+    : await runReadOnlyQuery(pool, sql);
   return {
     columns: result.fields.map((f) => f.name),
     rows: result.rows,

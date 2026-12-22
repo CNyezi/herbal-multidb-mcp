@@ -21,6 +21,12 @@ vi.mock("pg", () => ({
         this.record = { opts, ended: false };
         pgCalls.push(this.record);
       }
+      async connect() {
+        return {
+          query: async () => ({ fields: [{ name: "ok" }], rows: [{ ok: 1 }], rowCount: 1 }),
+          release: () => {},
+        };
+      }
       async query() {
         return { fields: [{ name: "ok" }], rows: [{ ok: 1 }], rowCount: 1 };
       }
