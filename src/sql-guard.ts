@@ -17,6 +17,7 @@ const MULTI_STATEMENT_RE = /;\s*\S/;
 const FILE_IO_RE = /\b(INTO\s+(OUT|DUMP)FILE|LOAD_FILE|LOAD\s+DATA)\b/i;
 
 const DANGEROUS_TYPES = new Set(["drop", "truncate"]);
+const PG_EXPLAIN_PREFIX_RE = /^\s*EXPLAIN\s+/i;
 
 type ValidationResult = { ok: true } | { ok: false; reason: string };
 
@@ -51,10 +52,31 @@ export function validateSql(sql: string, allowWrite = false, dbType?: DbType): V
 
   // Default: read-only
   const isPostgres = dbType === "postgres";
+  // node-sql-parser's PostgreSQL grammar cannot parse EXPLAIN; strip one leading
+  // EXPLAIN keyword only for validation while keeping the original SQL for execution.
+  const hasPgExplainPrefix = isPostgres && PG_EXPLAIN_PREFIX_RE.test(sql);
+  const sqlToParse = hasPgExplainPrefix ? sql.replace(PG_EXPLAIN_PREFIX_RE, "") : sql;
   const parser = new Parser();
   try {
-    const ast = parser.astify(sql, { database: isPostgres ? "PostgreSQL" : "MySQL" });
+    const ast = parser.astify(sqlToParse, { database: isPostgres ? "PostgreSQL" : "MySQL" });
     const statements = Array.isArray(ast) ? ast : [ast];
+
+    if (hasPgExplainPrefix) {
+      if (statements.length > 1) {
+        return { ok: false, reason: "Multi-statement SQL is not allowed" };
+      }
+      if (statements.length === 0 || !statements[0]?.type) {
+        return { ok: false, reason: "看不懂这种写法，未执行" };
+      }
+      const stmtType = statements[0].type;
+      if (stmtType.toLowerCase() !== "select") {
+        return {
+          ok: false,
+          reason: `Statement type "${stmtType}" is not allowed after EXPLAIN. Only EXPLAIN SELECT is permitted. Set allowWrite: true in config to enable write operations.`,
+        };
+      }
+      return { ok: true };
+    }
 
     for (const stmt of statements) {
       if (!ALLOWED_TYPES.has(stmt.type?.toLowerCase())) {

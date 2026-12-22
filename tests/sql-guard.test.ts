@@ -167,21 +167,68 @@ describe("validateSql", () => {
       ).toEqual({ ok: true });
     });
 
-    it("rejects unparseable PG syntax with exact Chinese message and does NOT fall back to MySQL", () => {
-      // EXPLAIN SELECT parses in MySQL dialect but fails in node-sql-parser PostgreSQL dialect
+    it("allows leading EXPLAIN on a single PG SELECT (case/whitespace insensitive) and rejects invalid forms", () => {
+      // Valid single SELECT after leading EXPLAIN
       expect(validateSql("EXPLAIN SELECT * FROM admin.admin_roles", false, "postgres")).toEqual({
-        ok: false,
-        reason: "看不懂这种写法，未执行",
+        ok: true,
       });
-      expect(validateSql("EXPLAIN ANALYZE SELECT 1", false, "postgres")).toEqual({
-        ok: false,
-        reason: "看不懂这种写法，未执行",
+      expect(
+        validateSql(
+          "  explain\n\tSELECT count(*) FILTER (WHERE id > 1) AS n FROM admin.admin_roles",
+          false,
+          "postgres",
+        ),
+      ).toEqual({ ok: true });
+      expect(
+        validateSql("EXPLAIN WITH c AS (SELECT 1) SELECT * FROM c", false, "postgres"),
+      ).toEqual({ ok: true });
+      expect(validateSql("EXPLAIN SELECT now()::date AS d;", false, "postgres")).toEqual({
+        ok: true,
       });
+
+      // Rejected non-SELECT statements after EXPLAIN
+      for (const sql of [
+        "EXPLAIN INSERT INTO admin.admin_roles (name) VALUES ('x')",
+        "EXPLAIN UPDATE admin.admin_roles SET name = 'x' WHERE id = 1",
+        "EXPLAIN DELETE FROM admin.admin_roles WHERE id = 1",
+        "EXPLAIN DROP TABLE admin.admin_roles",
+        "EXPLAIN TRUNCATE TABLE admin.admin_roles",
+        "EXPLAIN SHOW search_path",
+      ]) {
+        expect(validateSql(sql, false, "postgres").ok).toBe(false);
+      }
+
+      // Rejected options, ANALYZE, nested EXPLAIN, bare EXPLAIN, and multi-statement
+      for (const sql of [
+        "EXPLAIN ANALYZE SELECT 1",
+        "EXPLAIN (ANALYZE, BUFFERS) SELECT 1",
+        "EXPLAIN (COSTS false) SELECT 1",
+        "EXPLAIN(ANALYZE) SELECT 1",
+        "EXPLAIN EXPLAIN SELECT 1",
+        "EXPLAIN",
+        "EXPLAIN ;",
+      ]) {
+        expect(validateSql(sql, false, "postgres")).toEqual({
+          ok: false,
+          reason: "看不懂这种写法，未执行",
+        });
+      }
+      expect(
+        validateSql("EXPLAIN SELECT 1; DROP TABLE admin.admin_roles", false, "postgres"),
+      ).toEqual({
+        ok: false,
+        reason: "Multi-statement SQL is not allowed",
+      });
+    });
+
+    it("rejects unparseable PG syntax with exact Chinese message and does NOT fall back to MySQL", () => {
       expect(validateSql("FROBNICATE TABLE admin.admin_roles", false, "postgres")).toEqual({
         ok: false,
         reason: "看不懂这种写法，未执行",
       });
-      expect(validateSql("SELECT JSON_TABLE(@x, '$[*]' COLUMNS(v INT PATH '$')) AS j", false, "postgres")).toEqual({
+      expect(
+        validateSql("SELECT JSON_TABLE(@x, '$[*]' COLUMNS(v INT PATH '$')) AS j", false, "postgres"),
+      ).toEqual({
         ok: false,
         reason: "看不懂这种写法，未执行",
       });

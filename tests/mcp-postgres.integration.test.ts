@@ -291,16 +291,48 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreS
     ]);
   });
 
-  it("rejects EXPLAIN and unknown syntax in sql-guard with exact Chinese message (never sent to PG)", async () => {
+  it("executes EXPLAIN on single SELECT and blocks invalid EXPLAIN forms without sending to PG", async () => {
+    const before = await snapshotRoles();
+
+    const plan = await callQuery("ro-pg", "EXPLAIN SELECT * FROM admin.admin_roles");
+    expect(plan.isError).toBe(false);
+    const parsedPlan = JSON.parse(plan.text) as { columns: string[]; rows: Array<Record<string, unknown>> };
+    expect(parsedPlan.columns).toEqual(["QUERY PLAN"]);
+    expect(parsedPlan.rows.length).toBeGreaterThan(0);
+
+    const planLower = await callQuery(
+      "ro-pg",
+      "  explain\n\tSELECT count(*) FILTER (WHERE id > 1) AS n FROM admin.admin_roles",
+    );
+    expect(planLower.isError).toBe(false);
+    expect(JSON.parse(planLower.text).columns).toEqual(["QUERY PLAN"]);
+
     for (const sql of [
-      "EXPLAIN SELECT * FROM admin.admin_roles",
+      "EXPLAIN INSERT INTO admin.admin_roles (name) VALUES ('bad')",
+      "EXPLAIN DELETE FROM admin.admin_roles WHERE id = 1",
+    ]) {
+      const res = await callQuery("ro-pg", sql);
+      expect(res.isError).toBe(true);
+      expect(res.text).toMatch(/^BLOCKED: Statement type /);
+    }
+
+    for (const sql of [
       "EXPLAIN ANALYZE SELECT * FROM admin.admin_roles",
+      "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM admin.admin_roles",
+      "EXPLAIN EXPLAIN SELECT * FROM admin.admin_roles",
       "FROBNICATE TABLE admin.admin_roles",
     ]) {
       const res = await callQuery("ro-pg", sql);
       expect(res.isError).toBe(true);
       expect(res.text).toBe("BLOCKED: 看不懂这种写法，未执行");
     }
+
+    const multi = await callQuery("ro-pg", "EXPLAIN SELECT 1; DROP TABLE admin.admin_roles");
+    expect(multi.isError).toBe(true);
+    expect(multi.text).toBe("BLOCKED: Multi-statement SQL is not allowed");
+
+    expect(await snapshotRoles()).toEqual(before);
+    expect(await countIdleInTx()).toBe(0);
   });
 
   it("blocks INSERT/UPDATE/DELETE, writable WITH, SELECT INTO, multi-statement, and DROP/TRUNCATE", async () => {
