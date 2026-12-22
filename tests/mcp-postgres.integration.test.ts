@@ -25,6 +25,9 @@ type ToolResponse = {
 };
 
 describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreSQL", () => {
+  const SUITE_DB = `herbal_pg_ro_test_mcp_${process.pid}`;
+  const SUITE_TIMEOUT_ROLE = `ro_timeout_mcp_${process.pid}`;
+  let bootstrapPool: pg.Pool;
   let adminPool: pg.Pool;
   let tmpHome = "";
   let client: Client;
@@ -53,7 +56,7 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreS
        WHERE datname = $1
          AND pid <> pg_backend_pid()
          AND state LIKE 'idle in transaction%'`,
-      [TEST_DB],
+      [SUITE_DB],
     );
     return Number(res.rows[0].n);
   }
@@ -66,24 +69,36 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreS
       throw new Error(`Refusing unexpected test database name: ${TEST_DB}`);
     }
 
-    adminPool = new pg.Pool({
+    bootstrapPool = new pg.Pool({
       host: TEST_HOST,
       port: TEST_PORT,
       database: TEST_DB,
+      user: TEST_USER,
+      password: TEST_PASSWORD,
+      max: 1,
+      connectionTimeoutMillis: 5000,
+    });
+
+    const idCheck = await bootstrapPool.query<{ db: string; usr: string; server_port: number }>(
+      "SELECT current_database() AS db, current_user AS usr, inet_server_port() AS server_port",
+    );
+    expect(idCheck.rows[0].db).toBe("herbal_pg_ro_test");
+    expect(idCheck.rows[0].usr).toBe(TEST_USER);
+
+    await bootstrapPool.query(`DROP DATABASE IF EXISTS "${SUITE_DB}"`);
+    await bootstrapPool.query(`CREATE DATABASE "${SUITE_DB}"`);
+
+    adminPool = new pg.Pool({
+      host: TEST_HOST,
+      port: TEST_PORT,
+      database: SUITE_DB,
       user: TEST_USER,
       password: TEST_PASSWORD,
       max: 2,
       connectionTimeoutMillis: 5000,
     });
 
-    const idCheck = await adminPool.query<{ db: string; usr: string; server_port: number }>(
-      "SELECT current_database() AS db, current_user AS usr, inet_server_port() AS server_port",
-    );
-    expect(idCheck.rows[0].db).toBe("herbal_pg_ro_test");
-    expect(idCheck.rows[0].usr).toBe(TEST_USER);
-
     await adminPool.query(`
-      DROP SCHEMA IF EXISTS admin CASCADE;
       CREATE SCHEMA admin;
       CREATE TABLE admin.admin_roles (
         id serial PRIMARY KEY,
@@ -96,18 +111,13 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreS
         ('root', '{"role":"admin","active":true}'::jsonb, '1h', 10),
         ('ops', '{"role":"ops","active":true}'::jsonb, '1d', 20),
         ('viewer', '{"active":false}'::jsonb, '7d', 30);
-      DROP TABLE IF EXISTS ro_guard_marker;
       CREATE TABLE ro_guard_marker (marker text PRIMARY KEY);
       INSERT INTO ro_guard_marker (marker) VALUES ('${EXPECTED_MARKER}');
-      DO $$
-      BEGIN
-        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ro_timeout_user') THEN
-          CREATE ROLE ro_timeout_user LOGIN PASSWORD 'ro_timeout_pass';
-        END IF;
-      END $$;
-      GRANT USAGE ON SCHEMA admin, public TO ro_timeout_user;
-      GRANT SELECT ON admin.admin_roles, ro_guard_marker TO ro_timeout_user;
-      ALTER ROLE ro_timeout_user SET statement_timeout = '150ms';
+      DROP ROLE IF EXISTS "${SUITE_TIMEOUT_ROLE}";
+      CREATE ROLE "${SUITE_TIMEOUT_ROLE}" LOGIN PASSWORD 'ro_timeout_pass';
+      GRANT USAGE ON SCHEMA admin, public TO "${SUITE_TIMEOUT_ROLE}";
+      GRANT SELECT ON admin.admin_roles, ro_guard_marker TO "${SUITE_TIMEOUT_ROLE}";
+      ALTER ROLE "${SUITE_TIMEOUT_ROLE}" SET statement_timeout = '150ms';
     `);
 
     tmpHome = mkdtempSync(path.join(os.tmpdir(), "herbal-mcp-it-"));
@@ -122,7 +132,7 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreS
         type: postgres
         host: ${TEST_HOST}
         port: ${TEST_PORT}
-        database: ${TEST_DB}
+        database: ${SUITE_DB}
         user: ${TEST_USER}
         password: ${TEST_PASSWORD}
         allowWrite: false
@@ -130,7 +140,7 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreS
         type: postgres
         host: ${TEST_HOST}
         port: ${TEST_PORT}
-        database: ${TEST_DB}
+        database: ${SUITE_DB}
         user: ${TEST_USER}
         password: ${TEST_PASSWORD}
         allowWrite: true
@@ -138,8 +148,8 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreS
         type: postgres
         host: ${TEST_HOST}
         port: ${TEST_PORT}
-        database: ${TEST_DB}
-        user: ro_timeout_user
+        database: ${SUITE_DB}
+        user: ${SUITE_TIMEOUT_ROLE}
         password: ro_timeout_pass
         allowWrite: false
 `,
@@ -158,10 +168,23 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreS
   afterAll(async () => {
     await client?.close();
     await transport?.close();
-    await adminPool?.end();
-    if (tmpHome) {
-      rmSync(tmpHome, { recursive: true, force: true });
+    let remainingIdleInTx = 0;
+    try {
+      if (adminPool) {
+        remainingIdleInTx = await countIdleInTx();
+        await adminPool.end();
+      }
+    } finally {
+      if (bootstrapPool) {
+        await bootstrapPool.query(`DROP DATABASE IF EXISTS "${SUITE_DB}"`);
+        await bootstrapPool.query(`DROP ROLE IF EXISTS "${SUITE_TIMEOUT_ROLE}"`);
+        await bootstrapPool.end();
+      }
+      if (tmpHome) {
+        rmSync(tmpHome, { recursive: true, force: true });
+      }
     }
+    expect(remainingIdleInTx).toBe(0);
   });
 
   it("executes now()::date, AT TIME ZONE UTC, and count(*) FILTER (WHERE ...) via query tool", async () => {

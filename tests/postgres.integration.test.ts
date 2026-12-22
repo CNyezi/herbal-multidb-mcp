@@ -18,20 +18,23 @@ const EXPECTED_MARKER = process.env.HERBAL_TEST_PG_MARKER ?? "herbal-isolated-ro
 const shouldRun = Boolean(TEST_PORT);
 
 describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
+  const SUITE_DB = `herbal_pg_ro_test_driver_${process.pid}`;
+  const SUITE_TIMEOUT_ROLE = `ro_timeout_driver_${process.pid}`;
+  let bootstrapPool: pg.Pool;
   let adminPool: pg.Pool;
 
   const baseConfig: ConnectionConfig = {
     type: "postgres",
     host: TEST_HOST,
     port: TEST_PORT,
-    database: TEST_DB,
+    database: SUITE_DB,
     user: TEST_USER,
     password: TEST_PASSWORD,
   };
 
   const timeoutConfig: ConnectionConfig = {
     ...baseConfig,
-    user: "ro_timeout_user",
+    user: SUITE_TIMEOUT_ROLE,
     password: "ro_timeout_pass",
   };
 
@@ -62,18 +65,18 @@ describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
       throw new Error(`Refusing unexpected test database name: ${TEST_DB}`);
     }
 
-    adminPool = new pg.Pool({
+    bootstrapPool = new pg.Pool({
       host: TEST_HOST,
       port: TEST_PORT,
       database: TEST_DB,
       user: TEST_USER,
       password: TEST_PASSWORD,
-      max: 2,
+      max: 1,
       connectionTimeoutMillis: 5000,
     });
 
-    // Verify isolated DB identity before creating synthetic tables
-    const idCheck = await adminPool.query<{
+    // Verify isolated bootstrap DB identity before creating per-suite database
+    const idCheck = await bootstrapPool.query<{
       db: string;
       usr: string;
       server_port: number;
@@ -88,9 +91,19 @@ describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
     expect(info.db).toBe("herbal_pg_ro_test");
     expect(info.usr).toBe(TEST_USER);
 
-    await adminPool.query("DROP TABLE IF EXISTS ro_items_copy");
-    await adminPool.query("DROP TABLE IF EXISTS ro_items");
-    await adminPool.query("DROP TABLE IF EXISTS ro_guard_marker");
+    await bootstrapPool.query(`DROP DATABASE IF EXISTS "${SUITE_DB}"`);
+    await bootstrapPool.query(`CREATE DATABASE "${SUITE_DB}"`);
+
+    adminPool = new pg.Pool({
+      host: TEST_HOST,
+      port: TEST_PORT,
+      database: SUITE_DB,
+      user: TEST_USER,
+      password: TEST_PASSWORD,
+      max: 2,
+      connectionTimeoutMillis: 5000,
+    });
+
     await adminPool.query(`
       CREATE TABLE ro_guard_marker (
         marker text PRIMARY KEY,
@@ -102,26 +115,30 @@ describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
         name text NOT NULL
       );
       INSERT INTO ro_items (name) VALUES ('alpha'), ('beta');
-    `);
-
-    await adminPool.query(`
-      DO $$
-      BEGIN
-        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ro_timeout_user') THEN
-          CREATE ROLE ro_timeout_user LOGIN PASSWORD 'ro_timeout_pass';
-        END IF;
-      END $$;
-      GRANT USAGE ON SCHEMA public TO ro_timeout_user;
-      GRANT SELECT ON ro_items, ro_guard_marker TO ro_timeout_user;
-      ALTER ROLE ro_timeout_user SET statement_timeout = '150ms';
+      DROP ROLE IF EXISTS "${SUITE_TIMEOUT_ROLE}";
+      CREATE ROLE "${SUITE_TIMEOUT_ROLE}" LOGIN PASSWORD 'ro_timeout_pass';
+      GRANT USAGE ON SCHEMA public TO "${SUITE_TIMEOUT_ROLE}";
+      GRANT SELECT ON ro_items, ro_guard_marker TO "${SUITE_TIMEOUT_ROLE}";
+      ALTER ROLE "${SUITE_TIMEOUT_ROLE}" SET statement_timeout = '150ms';
     `);
   });
 
   afterAll(async () => {
     await closePostgresPools();
-    if (adminPool) {
-      await adminPool.end();
+    let remainingIdleInTx = 0;
+    try {
+      if (adminPool) {
+        remainingIdleInTx = await countIdleInTx(SUITE_DB);
+        await adminPool.end();
+      }
+    } finally {
+      if (bootstrapPool) {
+        await bootstrapPool.query(`DROP DATABASE IF EXISTS "${SUITE_DB}"`);
+        await bootstrapPool.query(`DROP ROLE IF EXISTS "${SUITE_TIMEOUT_ROLE}"`);
+        await bootstrapPool.end();
+      }
     }
+    expect(remainingIdleInTx).toBe(0);
   });
 
   it("reads synthetic data and reports transaction_read_only = on", async () => {
@@ -148,7 +165,7 @@ describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
     const desc = await describeTablePostgres("it:ro", baseConfig, "ro_items");
     expect(desc.rows.map((r) => r.column_name)).toEqual(["id", "name"]);
 
-    expect(await countIdleInTx(TEST_DB)).toBe(0);
+    expect(await countIdleInTx(SUITE_DB)).toBe(0);
   });
 
   it("blocks INSERT, UPDATE, and DELETE without changing table data", async () => {
@@ -165,7 +182,7 @@ describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
     }
 
     expect(await snapshotRows()).toEqual(before);
-    expect(await countIdleInTx(TEST_DB)).toBe(0);
+    expect(await countIdleInTx(SUITE_DB)).toBe(0);
   });
 
   it("blocks writable WITH CTEs (INSERT/UPDATE/DELETE) without changing table data", async () => {
@@ -182,7 +199,7 @@ describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
     }
 
     expect(await snapshotRows()).toEqual(before);
-    expect(await countIdleInTx(TEST_DB)).toBe(0);
+    expect(await countIdleInTx(SUITE_DB)).toBe(0);
   });
 
   it("blocks SELECT INTO without creating a table", async () => {
@@ -196,7 +213,7 @@ describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
       "SELECT to_regclass('public.ro_items_copy')::text AS tbl",
     );
     expect(exists.rows[0].tbl).toBeNull();
-    expect(await countIdleInTx(TEST_DB)).toBe(0);
+    expect(await countIdleInTx(SUITE_DB)).toBe(0);
   });
 
   it("recovers cleanly after query exception and PostgreSQL statement_timeout (57014)", async () => {
@@ -218,7 +235,7 @@ describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
     );
     expect(afterTimeout.rows).toEqual([{ n: 2 }]);
 
-    expect(await countIdleInTx(TEST_DB)).toBe(0);
+    expect(await countIdleInTx(SUITE_DB)).toBe(0);
   });
 
   it("discards terminated backend (57P01) and succeeds on a fresh connection", async () => {
@@ -241,7 +258,7 @@ describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
       const act = await adminPool.query<{ pid: number }>(
         `SELECT pid FROM pg_stat_activity
          WHERE datname = $1 AND state = 'active' AND query LIKE $2`,
-        [TEST_DB, `%${appName}%`],
+        [SUITE_DB, `%${appName}%`],
       );
       if (act.rows.length > 0) {
         await adminPool.query("SELECT pg_terminate_backend($1)", [act.rows[0].pid]);
@@ -257,7 +274,7 @@ describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
     const recovered = await queryPostgres(killKey, killCfg, "SELECT pg_backend_pid() AS pid");
     const secondPid = recovered.rows[0].pid as number;
     expect(secondPid).not.toBe(firstPid);
-    expect(await countIdleInTx(TEST_DB)).toBe(0);
+    expect(await countIdleInTx(SUITE_DB)).toBe(0);
   });
 
   it("handles concurrent read-only and allowWrite queries on the same pool without state bleed", async () => {
@@ -314,6 +331,6 @@ describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
 
     const rows = await snapshotRows();
     expect(rows.map((r) => r.name).sort()).toEqual(["alpha", "beta", "rw-good-1", "rw-good-2"]);
-    expect(await countIdleInTx(TEST_DB)).toBe(0);
+    expect(await countIdleInTx(SUITE_DB)).toBe(0);
   });
 });
