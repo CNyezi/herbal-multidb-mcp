@@ -154,7 +154,7 @@ server.tool(
     try {
       const { name, project: proj } = getProject(project);
       const { key, config: connCfg } = getConnection(proj, name, connection);
-      const guard = validateSql(sql, connCfg.allowWrite);
+      const guard = validateSql(sql, connCfg.allowWrite, connCfg.type);
       if (!guard.ok) {
         return err(`BLOCKED: ${guard.reason}`);
       }

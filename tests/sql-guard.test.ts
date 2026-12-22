@@ -127,4 +127,107 @@ describe("validateSql", () => {
   it("blocks LOAD DATA INFILE even with allowWrite", () => {
     expect(validateSql("LOAD DATA INFILE '/tmp/x' INTO TABLE t", true).ok).toBe(false);
   });
+
+  // PostgreSQL read-only dialect support
+  describe("postgres read-only dialect", () => {
+    it("allows :: cast, AT TIME ZONE, FILTER (WHERE), and aggregate ORDER BY", () => {
+      expect(validateSql("SELECT now()::date AS d", false, "postgres")).toEqual({ ok: true });
+      expect(validateSql("SELECT now() AT TIME ZONE 'UTC' AS d", false, "postgres")).toEqual({ ok: true });
+      expect(
+        validateSql(
+          "SELECT count(*) FILTER (WHERE id > 1) AS n FROM admin.admin_roles",
+          false,
+          "postgres",
+        ),
+      ).toEqual({ ok: true });
+      expect(
+        validateSql("SELECT string_agg(name, ',' ORDER BY id) FROM admin.admin_roles", false, "postgres"),
+      ).toEqual({ ok: true });
+    });
+
+    it("allows existing valid PG queries: WITH, CASE, date, count DISTINCT, jsonb ? and @>", () => {
+      expect(
+        validateSql("WITH c AS (SELECT id FROM admin.admin_roles) SELECT count(*) FROM c", false, "postgres"),
+      ).toEqual({ ok: true });
+      expect(
+        validateSql("SELECT CASE WHEN id > 1 THEN 'a' ELSE 'b' END FROM admin.admin_roles", false, "postgres"),
+      ).toEqual({ ok: true });
+      expect(validateSql("SELECT date '2026-01-01' AS d", false, "postgres")).toEqual({ ok: true });
+      expect(
+        validateSql("SELECT count(DISTINCT id) FROM admin.admin_roles", false, "postgres"),
+      ).toEqual({ ok: true });
+      expect(validateSql("SELECT meta ? 'k' FROM admin.admin_roles", false, "postgres")).toEqual({
+        ok: true,
+      });
+      expect(
+        validateSql("SELECT meta @> '{\"role\":\"admin\"}'::jsonb FROM admin.admin_roles", false, "postgres"),
+      ).toEqual({ ok: true });
+      expect(
+        validateSql("SELECT interval, rows FROM admin.admin_roles", false, "postgres"),
+      ).toEqual({ ok: true });
+    });
+
+    it("rejects unparseable PG syntax with exact Chinese message and does NOT fall back to MySQL", () => {
+      // EXPLAIN SELECT parses in MySQL dialect but fails in node-sql-parser PostgreSQL dialect
+      expect(validateSql("EXPLAIN SELECT * FROM admin.admin_roles", false, "postgres")).toEqual({
+        ok: false,
+        reason: "看不懂这种写法，未执行",
+      });
+      expect(validateSql("EXPLAIN ANALYZE SELECT 1", false, "postgres")).toEqual({
+        ok: false,
+        reason: "看不懂这种写法，未执行",
+      });
+      expect(validateSql("FROBNICATE TABLE admin.admin_roles", false, "postgres")).toEqual({
+        ok: false,
+        reason: "看不懂这种写法，未执行",
+      });
+      expect(validateSql("SELECT JSON_TABLE(@x, '$[*]' COLUMNS(v INT PATH '$')) AS j", false, "postgres")).toEqual({
+        ok: false,
+        reason: "看不懂这种写法，未执行",
+      });
+    });
+
+    it("still blocks INSERT/UPDATE/DELETE/DROP/TRUNCATE and multi-statement on read-only postgres", () => {
+      expect(validateSql("INSERT INTO admin.admin_roles (name) VALUES ('x')", false, "postgres").ok).toBe(false);
+      expect(validateSql("UPDATE admin.admin_roles SET name = 'x' WHERE id = 1", false, "postgres").ok).toBe(false);
+      expect(validateSql("DELETE FROM admin.admin_roles WHERE id = 1", false, "postgres").ok).toBe(false);
+      expect(validateSql("DROP TABLE admin.admin_roles", false, "postgres").ok).toBe(false);
+      expect(validateSql("TRUNCATE TABLE admin.admin_roles", false, "postgres").ok).toBe(false);
+      expect(validateSql("SELECT 1; DROP TABLE admin.admin_roles", false, "postgres").ok).toBe(false);
+    });
+
+    it("keeps DROP/TRUNCATE blocked and preserves 0.1.9 MySQL-parser allowWrite behavior", () => {
+      expect(validateSql("DROP TABLE admin.admin_roles", true, "postgres").ok).toBe(false);
+      expect(validateSql("TRUNCATE TABLE admin.admin_roles", true, "postgres").ok).toBe(false);
+      expect(validateSql("INSERT INTO admin.admin_roles (name) VALUES ('x')", true, "postgres")).toEqual({
+        ok: true,
+      });
+      // allowWrite keeps 0.1.9 behavior (MySQL parser, old error message)
+      expect(validateSql("SELECT now()::date AS d", true, "postgres")).toEqual({
+        ok: false,
+        reason: "Could not parse SQL; rejected so DROP/TRUNCATE stay blocked.",
+      });
+    });
+
+    it("keeps mysql and clickhouse behavior unchanged (still MySQL dialect and old messages)", () => {
+      for (const dbType of ["mysql", "clickhouse"] as const) {
+        expect(validateSql("SELECT now()::date AS d", false, dbType)).toEqual({
+          ok: false,
+          reason: "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed.",
+        });
+        expect(validateSql("SELECT now() AT TIME ZONE 'UTC' AS d", false, dbType)).toEqual({
+          ok: false,
+          reason: "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed.",
+        });
+        expect(
+          validateSql("SELECT count(*) FILTER (WHERE id > 1) AS n FROM admin.admin_roles", false, dbType),
+        ).toEqual({
+          ok: false,
+          reason: "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed.",
+        });
+        expect(validateSql("EXPLAIN SELECT * FROM users", false, dbType)).toEqual({ ok: true });
+        expect(validateSql("SHOW TABLES", false, dbType)).toEqual({ ok: true });
+      }
+    });
+  });
 });

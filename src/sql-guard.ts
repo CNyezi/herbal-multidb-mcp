@@ -1,4 +1,5 @@
 import pkg from "node-sql-parser";
+import type { DbType } from "./types.js";
 const { Parser } = pkg;
 
 const ALLOWED_TYPES = new Set([
@@ -19,7 +20,7 @@ const DANGEROUS_TYPES = new Set(["drop", "truncate"]);
 
 type ValidationResult = { ok: true } | { ok: false; reason: string };
 
-export function validateSql(sql: string, allowWrite = false): ValidationResult {
+export function validateSql(sql: string, allowWrite = false, dbType?: DbType): ValidationResult {
   // Always block multi-statement (injection risk)
   if (MULTI_STATEMENT_RE.test(sql)) {
     return { ok: false, reason: "Multi-statement SQL is not allowed" };
@@ -49,9 +50,10 @@ export function validateSql(sql: string, allowWrite = false): ValidationResult {
   }
 
   // Default: read-only
+  const isPostgres = dbType === "postgres";
   const parser = new Parser();
   try {
-    const ast = parser.astify(sql, { database: "MySQL" });
+    const ast = parser.astify(sql, { database: isPostgres ? "PostgreSQL" : "MySQL" });
     const statements = Array.isArray(ast) ? ast : [ast];
 
     for (const stmt of statements) {
@@ -64,7 +66,10 @@ export function validateSql(sql: string, allowWrite = false): ValidationResult {
     }
     return { ok: true };
   } catch {
-    // Fail-closed: cannot verify the statement type, so reject it.
+    // Fail-closed: cannot verify the statement type, so reject it without falling back to another dialect.
+    if (isPostgres) {
+      return { ok: false, reason: "看不懂这种写法，未执行" };
+    }
     return { ok: false, reason: "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed." };
   }
 }
