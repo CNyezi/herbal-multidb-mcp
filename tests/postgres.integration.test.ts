@@ -165,6 +165,37 @@ describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
     const desc = await describeTablePostgres("it:ro", baseConfig, "ro_items");
     expect(desc.rows.map((r) => r.column_name)).toEqual(["id", "name"]);
 
+    // Verify extended queryMode still supports SHOW ALL, EXPLAIN (ANALYZE, FORMAT JSON), TABLE, and trailing ';'
+    const showAll = await queryPostgres("it:ro", baseConfig, "SHOW ALL");
+    expect(showAll.rows.length).toBeGreaterThan(50);
+    const expJson = await queryPostgres(
+      "it:ro",
+      baseConfig,
+      "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM ro_items",
+    );
+    expect(expJson.rows).toHaveLength(1);
+    const tbl = await queryPostgres("it:ro", baseConfig, "TABLE ro_items");
+    expect(tbl.rows).toHaveLength(2);
+    const semi = await queryPostgres("it:ro", baseConfig, "SELECT 1 AS ok;");
+    expect(semi.rows).toEqual([{ ok: 1 }]);
+
+    expect(await countIdleInTx(SUITE_DB)).toBe(0);
+  });
+
+  it("rejects multi-statement COMMIT+INSERT bypasses at protocol level via extended queryMode without changing rows", async () => {
+    const before = await snapshotRows();
+
+    for (const sql of [
+      "SELECT 1 --\r; COMMIT; INSERT INTO ro_items (name) VALUES ('bypass-cr')",
+      "SELECT 1 AS é$$; COMMIT; INSERT INTO ro_items (name) VALUES ('bypass-nonascii-ident'); SELECT 1 AS é$$",
+      "SELECT $é$'$é$; COMMIT; INSERT INTO ro_items (name) VALUES ('bypass-nonascii-dollar'); --'",
+    ]) {
+      await expect(queryPostgres("it:ro", baseConfig, sql)).rejects.toMatchObject({
+        code: "42601",
+      });
+    }
+
+    expect(await snapshotRows()).toEqual(before);
     expect(await countIdleInTx(SUITE_DB)).toBe(0);
   });
 

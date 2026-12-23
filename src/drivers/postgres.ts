@@ -33,6 +33,8 @@ function isRecoverablePgServerError(err: unknown): boolean {
   return !e.code.startsWith("08") && !e.code.startsWith("57P");
 }
 
+type ExtendedQueryConfig = pg.QueryConfig & { queryMode: "extended" };
+
 async function runReadOnlyQuery(pool: pg.Pool, sql: string): Promise<pg.QueryResult> {
   const client = await pool.connect();
   let destroy = false;
@@ -62,7 +64,8 @@ async function runReadOnlyQuery(pool: pg.Pool, sql: string): Promise<pg.QueryRes
     try {
       await client.query("BEGIN READ ONLY");
       inTransaction = true;
-      queryResult = await client.query(sql);
+      const extendedQuery: ExtendedQueryConfig = { text: sql, queryMode: "extended" };
+      queryResult = await client.query(extendedQuery);
     } catch (err) {
       hasQueryError = true;
       queryError = err;

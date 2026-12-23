@@ -282,8 +282,30 @@ describe("validateSql", () => {
         "/* comment */ INSERT INTO admin.admin_roles (name) VALUES ('x')",
         "-- comment\nDELETE FROM admin.admin_roles WHERE id = 1",
         "/* outer /* nested */ comment */ UPDATE admin.admin_roles SET name = 'x'",
+        // Lexer bypasses: \r ends PG -- comments; non-ASCII ident + $$; non-ASCII dollar tags
+        "SELECT 1 --\r; COMMIT; INSERT INTO t VALUES (9)",
+        "SELECT 1 AS é$$; COMMIT; INSERT INTO t VALUES (9); SELECT 1 AS é$$",
+        "SELECT $é$'$é$; COMMIT; INSERT INTO t VALUES (9); --'",
+        "SELECT 1 AS \u00a0$$; COMMIT; INSERT INTO t VALUES (9); SELECT 1 AS \u00a0$$",
+        "SELECT $\u00a0$'$\u00a0$; COMMIT; INSERT INTO t VALUES (9); --'",
+        // PG \v whitespace and Unicode escape identifiers bypassing set_config()
+        "SELECT set_config\v('work_mem', '64MB', false)",
+        'SELECT U&"set\\005fconfig"(\'work_mem\', \'64MB\', false)',
+        'SELECT u&"set\\+00005fconfig"(\'work_mem\', \'64MB\', false)',
+        'SELECT U&"set!005fconfig" UESCAPE \'!\'(\'work_mem\', \'64MB\', false)',
       ]) {
         expect(validateSql(sql, false, "postgres").ok, sql).toBe(false);
+      }
+
+      // Single-statement benign non-ASCII identifiers, dollar tags, \v whitespace, and U&"" remain allowed
+      for (const sql of [
+        "SELECT 1 AS é$$",
+        "SELECT $é$a; b$é$ AS s",
+        "SELECT\v1 AS v",
+        'SELECT U&"my_col" FROM admin.admin_roles',
+        "SELECT 1 --\r+ 2 AS v",
+      ]) {
+        expect(validateSql(sql, false, "postgres"), sql).toEqual({ ok: true });
       }
     });
 
@@ -409,8 +431,32 @@ describe("validateSql", () => {
         "SELECT 1; /* c */ SELECT 2",
         "SELECT 'unterminated",
         "FROBNICATE TABLE events",
+        // ClickHouse lexer alignment: nested block comments, # / #! comments, heredoc strings, backslash-escaped idents, Unicode ws
+        "SELECT 1 /* /* */ ' */ INTO OUTFILE '/tmp/ch_pwn' /* ' */",
+        "SELECT 1 # '\n INTO OUTFILE '/tmp/ch_pwn' -- '",
+        "SELECT 1 #! '\n INTO OUTFILE '/tmp/ch_pwn' -- '",
+        "SELECT $$'$$ INTO OUTFILE '/tmp/ch_pwn' -- '",
+        "SELECT $é$'$é$ INTO OUTFILE '/tmp/ch_pwn' -- '",
+        'SELECT 1 AS "a\\" \' " INTO OUTFILE \'/tmp/ch_pwn\' -- \'',
+        "SELECT 1 AS `a\\` ' ` INTO OUTFILE '/tmp/ch_pwn' -- '",
+        "SELECT 1 INTO\u200bOUTFILE '/tmp/ch_pwn'",
       ]) {
         expect(validateSql(sql, false, "clickhouse").ok, sql).toBe(false);
+      }
+
+      // Benign ClickHouse lexical forms remain allowed
+      for (const sql of [
+        "SELECT /* /* nested */ */ 1 AS v",
+        "SELECT 1 # comment\n+ 2 AS v",
+        "SELECT 1 #! shebang\n+ 2 AS v",
+        "SELECT $$a; b$$ AS s",
+        "SELECT $é$a; b$é$ AS s",
+        'SELECT 1 AS "a\\"b"',
+        "SELECT 1 AS `a\\`b`",
+        "SELECT\u00a01 AS v",
+        "\ufeffSELECT 1 AS v",
+      ]) {
+        expect(validateSql(sql, false, "clickhouse"), sql).toEqual({ ok: true });
       }
     });
   });
@@ -532,8 +578,26 @@ describe("validateSql", () => {
         "SELECT 1; DROP TABLE users",
         "SELECT 1; /* c */ SELECT 2",
         "SELECT 'unterminated",
+        // MySQL -- comment requires ASCII whitespace/control/EOF; --1 is arithmetic, not a comment
+        "SELECT 5--1 INTO OUTFILE '/tmp/leak.txt'",
+        "SELECT 5--1 INTO DUMPFILE '/tmp/leak.txt'",
+        "SELECT 5--\u00a01 INTO OUTFILE '/tmp/leak.txt'",
+        // MySQL -- and # comments do NOT terminate on bare \r (only \n)
+        "SELECT 1 -- \r'\n INTO OUTFILE '/tmp/leak.txt' -- '",
+        "SELECT 1 # \r'\n INTO OUTFILE '/tmp/leak.txt' -- '",
+        // No-space string literal before INTO OUTFILE
+        "SELECT 'a'INTO OUTFILE '/tmp/leak.txt'",
       ]) {
         expect(validateSql(sql, false, "mysql").ok, sql).toBe(false);
+      }
+
+      // Benign MySQL --1 arithmetic and \v whitespace remain allowed
+      for (const sql of [
+        "SELECT 5--1 AS v",
+        "SELECT\v1 AS v",
+        "SELECT 1 --\vcomment\n",
+      ]) {
+        expect(validateSql(sql, false, "mysql"), sql).toEqual({ ok: true });
       }
     });
   });

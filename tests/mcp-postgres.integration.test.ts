@@ -510,17 +510,32 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreS
       expect(res.text, sql).toMatch(/^BLOCKED: Statement type /);
     }
 
-    // Tool-blocked config mutations: SET, ALTER SYSTEM, set_config() (unqualified & schema-qualified)
+    // Tool-blocked config mutations: SET, ALTER SYSTEM, set_config() (unqualified, schema-qualified, \v, U&"")
     for (const sql of [
       "SET work_mem = '64MB'",
       "ALTER SYSTEM SET work_mem = '64MB'",
       "SELECT set_config('work_mem', '64MB', false)",
       "SELECT pg_catalog.set_config('work_mem', '64MB', false)",
       'SELECT "pg_catalog"."set_config"(\'work_mem\', \'64MB\', false)',
+      "SELECT set_config\v('work_mem', '64MB', false)",
+      'SELECT U&"set\\005fconfig"(\'work_mem\', \'64MB\', false)',
+      'SELECT u&"set\\+00005fconfig"(\'work_mem\', \'64MB\', false)',
+      'SELECT U&"set!005fconfig" UESCAPE \'!\'(\'work_mem\', \'64MB\', false)',
     ]) {
       const res = await callQuery("ro-pg", sql);
       expect(res.isError, sql).toBe(true);
       expect(res.text, sql).toMatch(/^BLOCKED:/);
+    }
+
+    // Tool-blocked lexer-divergence multi-statement COMMIT+INSERT bypasses (rows must stay unchanged)
+    for (const sql of [
+      "SELECT 1 --\r; COMMIT; INSERT INTO admin.admin_roles (name) VALUES ('bypass-cr')",
+      "SELECT 1 AS é$$; COMMIT; INSERT INTO admin.admin_roles (name) VALUES ('bypass-ident'); SELECT 1 AS é$$",
+      "SELECT $é$'$é$; COMMIT; INSERT INTO admin.admin_roles (name) VALUES ('bypass-dollar'); --'",
+    ]) {
+      const res = await callQuery("ro-pg", sql);
+      expect(res.isError, sql).toBe(true);
+      expect(res.text, sql).toBe("BLOCKED: Multi-statement SQL is not allowed");
     }
 
     // Verify zero config residue on same ro-pg connection and independent adminPool

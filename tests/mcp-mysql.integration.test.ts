@@ -412,6 +412,19 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated MySQL", 
 
     const settingsBefore = await readSettings();
 
+    // Determine a directory MySQL can actually write to so OUTFILE/DUMPFILE tests prove real prevention
+    const [sfpRows] = await adminPool.query<mysql.RowDataPacket[]>("SELECT @@secure_file_priv AS dir");
+    const rawSfp = sfpRows[0]?.dir;
+    const outDir = typeof rawSfp === "string" && rawSfp.length > 0 ? rawSfp.replace(/\/$/, "") : "/tmp";
+    const leakOutfile = `${outDir}/herbal_rework_leak_out_${process.pid}.txt`;
+    const leakDumpfile = `${outDir}/herbal_rework_leak_dump_${process.pid}.txt`;
+    const leakCrOutfile = `${outDir}/herbal_rework_leak_cr_${process.pid}.txt`;
+
+    // Benign --1 arithmetic works in MySQL (5 - (-1) = 6)
+    const arithRes = await callQuery("ro-mysql", "SELECT 5--1 AS v");
+    expect(arithRes.isError, arithRes.text).toBe(false);
+    expect(Number(JSON.parse(arithRes.text).rows[0].v)).toBe(6);
+
     // Tool-blocked statements
     for (const sql of [
       "INSERT INTO items (name, meta) VALUES ('bad', '{}')",
@@ -425,8 +438,12 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated MySQL", 
       "SET PERSIST max_execution_time = 9999",
       "KILL 1",
       "FLUSH TABLES",
-      "SELECT * FROM items INTO OUTFILE '/tmp/herbal_pwn'",
-      "SELECT * FROM items INTO /* c */ DUMPFILE '/tmp/herbal_pwn'",
+      `SELECT * FROM items INTO OUTFILE '${leakOutfile}'`,
+      `SELECT * FROM items INTO /* c */ DUMPFILE '${leakDumpfile}'`,
+      `SELECT 5--1 INTO OUTFILE '${leakOutfile}'`,
+      `SELECT 5--1 INTO DUMPFILE '${leakDumpfile}'`,
+      `SELECT 1 -- \r'\n INTO OUTFILE '${leakCrOutfile}' -- '`,
+      `SELECT 1 # \r'\n INTO OUTFILE '${leakCrOutfile}' -- '`,
       "/*! INSERT INTO items (name, meta) VALUES ('exec-cmt', '{}') */",
       "/*!50000 UPDATE items SET name = 'exec-cmt' WHERE id = 1 */",
       "/* comment */ INSERT INTO items (name, meta) VALUES ('cmt-ins', '{}')",
@@ -442,6 +459,14 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated MySQL", 
       const res = await callQuery("ro-mysql", sql);
       expect(res.isError, sql).toBe(true);
       expect(res.text, sql).toMatch(/^BLOCKED:/);
+    }
+
+    // Confirm none of the OUTFILE/DUMPFILE paths were created on the MySQL host
+    for (const filePath of [leakOutfile, leakDumpfile, leakCrOutfile]) {
+      const [loaded] = await adminPool.query<mysql.RowDataPacket[]>("SELECT LOAD_FILE(?) AS content", [
+        filePath,
+      ]);
+      expect(loaded[0].content, filePath).toBeNull();
     }
 
     // Verify zero config residue on same connection and independent adminPool

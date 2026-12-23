@@ -130,16 +130,65 @@ type ScanResult =
   | { ok: true; tokens: Token[]; nonLiteralText: string }
   | { ok: false; reason: string };
 
-function isIdentStart(ch: string): boolean {
+function isAsciiIdentStart(ch: string): boolean {
   return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_";
-}
-
-function isIdentPart(ch: string): boolean {
-  return isIdentStart(ch) || (ch >= "0" && ch <= "9") || ch === "$";
 }
 
 function isDigit(ch: string): boolean {
   return ch >= "0" && ch <= "9";
+}
+
+function isIdentStart(ch: string, dialect: "postgres" | "mysql" | "clickhouse"): boolean {
+  if (isAsciiIdentStart(ch)) return true;
+  if (dialect === "postgres") {
+    return ch.charCodeAt(0) >= 0x80;
+  }
+  if (dialect === "mysql") {
+    return ch === "$" || ch.charCodeAt(0) >= 0x80;
+  }
+  return ch === "$";
+}
+
+function isIdentPart(ch: string, dialect: "postgres" | "mysql" | "clickhouse"): boolean {
+  return isIdentStart(ch, dialect) || isDigit(ch) || ch === "$";
+}
+
+function isAsciiWhitespace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v";
+}
+
+function isClickHouseWhitespace(ch: string): boolean {
+  if (isAsciiWhitespace(ch)) return true;
+  const code = ch.charCodeAt(0);
+  return (
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    code === 0x180e ||
+    (code >= 0x2000 && code <= 0x200d) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x2060 ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
+function isWhitespace(ch: string, dialect: "postgres" | "mysql" | "clickhouse"): boolean {
+  return dialect === "clickhouse" ? isClickHouseWhitespace(ch) : isAsciiWhitespace(ch);
+}
+
+function isMysqlDashCommentFollower(code: number): boolean {
+  return code <= 0x20 || code === 0x7f;
+}
+
+function isPgDollarTagStart(ch: string): boolean {
+  return isAsciiIdentStart(ch) || ch.charCodeAt(0) >= 0x80;
+}
+
+function isPgDollarTagPart(ch: string): boolean {
+  return isPgDollarTagStart(ch) || isDigit(ch);
 }
 
 function matchPgDollarTag(sql: string, pos: number): string | null {
@@ -148,9 +197,9 @@ function matchPgDollarTag(sql: string, pos: number): string | null {
   if (j < sql.length && sql[j] === "$") {
     return "$$";
   }
-  if (j < sql.length && isIdentStart(sql[j])) {
+  if (j < sql.length && isPgDollarTagStart(sql[j])) {
     j += 1;
-    while (j < sql.length && (isIdentStart(sql[j]) || isDigit(sql[j]))) {
+    while (j < sql.length && isPgDollarTagPart(sql[j])) {
       j += 1;
     }
     if (j < sql.length && sql[j] === "$") {
@@ -158,6 +207,89 @@ function matchPgDollarTag(sql: string, pos: number): string | null {
     }
   }
   return null;
+}
+
+function isHexDigit(ch: string): boolean {
+  return (
+    (ch >= "0" && ch <= "9") ||
+    (ch >= "a" && ch <= "f") ||
+    (ch >= "A" && ch <= "F")
+  );
+}
+
+function decodePgUnicodeIdent(raw: string, escapeChar: string): string | null {
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    if (raw[i] !== escapeChar) {
+      out += raw[i];
+      i += 1;
+      continue;
+    }
+    if (i + 1 < raw.length && raw[i + 1] === escapeChar) {
+      out += escapeChar;
+      i += 2;
+      continue;
+    }
+    if (i + 1 < raw.length && raw[i + 1] === "+") {
+      if (i + 8 > raw.length) return null;
+      const hex = raw.slice(i + 2, i + 8);
+      for (let k = 0; k < 6; k++) {
+        if (!isHexDigit(hex[k])) return null;
+      }
+      const cp = parseInt(hex, 16);
+      if (cp === 0 || cp > 0x10ffff) return null;
+      out += String.fromCodePoint(cp);
+      i += 8;
+      continue;
+    }
+    if (i + 5 > raw.length) return null;
+    const hex = raw.slice(i + 1, i + 5);
+    for (let k = 0; k < 4; k++) {
+      if (!isHexDigit(hex[k])) return null;
+    }
+    const cp = parseInt(hex, 16);
+    if (cp === 0) return null;
+    out += String.fromCodePoint(cp);
+    i += 5;
+  }
+  return out;
+}
+
+function skipPgTrivia(sql: string, pos: number): number | null {
+  let i = pos;
+  const len = sql.length;
+  while (i < len) {
+    const ch = sql[i];
+    if (isAsciiWhitespace(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "-" && sql[i + 1] === "-") {
+      i += 2;
+      while (i < len && sql[i] !== "\n" && sql[i] !== "\r") i += 1;
+      continue;
+    }
+    if (ch === "/" && sql[i + 1] === "*") {
+      i += 2;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        if (sql[i] === "/" && sql[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (sql[i] === "*" && sql[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      if (depth !== 0) return null;
+      continue;
+    }
+    break;
+  }
+  return i;
 }
 
 function scanSql(sql: string, dialect: "postgres" | "mysql" | "clickhouse"): ScanResult {
@@ -172,23 +304,42 @@ function scanSql(sql: string, dialect: "postgres" | "mysql" | "clickhouse"): Sca
     const ch = sql[i];
 
     // Whitespace
-    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f") {
-      nonLiteralParts.push(" ");
+    if (isWhitespace(ch, dialect)) {
       i += 1;
       continue;
     }
 
     // Line comment: --
-    if (ch === "-" && sql[i + 1] === "-") {
-      nonLiteralParts.push(" ");
+    // PostgreSQL: always starts comment, ends at \n or \r.
+    // MySQL: requires ASCII whitespace/control char or EOF after --, ends only at \n.
+    // ClickHouse: always starts comment, ends only at \n.
+    if (
+      ch === "-" &&
+      sql[i + 1] === "-" &&
+      (dialect !== "mysql" || i + 2 >= len || isMysqlDashCommentFollower(sql.charCodeAt(i + 2)))
+    ) {
       i += 2;
+      if (dialect === "postgres") {
+        while (i < len && sql[i] !== "\n" && sql[i] !== "\r") i += 1;
+      } else {
+        while (i < len && sql[i] !== "\n") i += 1;
+      }
+      continue;
+    }
+
+    // MySQL # line comment (ends only at \n)
+    if (dialect === "mysql" && ch === "#") {
+      i += 1;
       while (i < len && sql[i] !== "\n") i += 1;
       continue;
     }
 
-    // MySQL # line comment
-    if (dialect === "mysql" && ch === "#") {
-      nonLiteralParts.push(" ");
+    // ClickHouse #! and '# ' line comments (ends only at \n; trailing # also becomes '# ' before FORMAT)
+    if (
+      dialect === "clickhouse" &&
+      ch === "#" &&
+      (i + 1 >= len || sql[i + 1] === "!" || sql[i + 1] === " ")
+    ) {
       i += 1;
       while (i < len && sql[i] !== "\n") i += 1;
       continue;
@@ -203,11 +354,11 @@ function scanSql(sql: string, dialect: "postgres" | "mysql" | "clickhouse"): Sca
           reason: "Executable comments (/*! ... */) are not allowed in read-only mode.",
         };
       }
-      nonLiteralParts.push(" ");
       i += 2;
       let depth = 1;
+      const supportsNested = dialect === "postgres" || dialect === "clickhouse";
       while (i < len && depth > 0) {
-        if (dialect === "postgres" && sql[i] === "/" && sql[i + 1] === "*") {
+        if (supportsNested && sql[i] === "/" && sql[i + 1] === "*") {
           depth += 1;
           i += 2;
         } else if (sql[i] === "*" && sql[i + 1] === "/") {
@@ -248,6 +399,88 @@ function scanSql(sql: string, dialect: "postgres" | "mysql" | "clickhouse"): Sca
         i = end + tag.length;
         continue;
       }
+    }
+
+    // ClickHouse heredoc raw string: $$...$$ or $tag$...$tag$
+    if (dialect === "clickhouse" && ch === "$") {
+      const secondDollar = sql.indexOf("$", i + 1);
+      if (secondDollar !== -1) {
+        const tag = sql.slice(i, secondDollar + 1);
+        const end = sql.indexOf(tag, secondDollar + 1);
+        if (end !== -1) {
+          tokens.push({ kind: "string", value: "" });
+          nonLiteralParts.push("''");
+          i = end + tag.length;
+          continue;
+        }
+        if (secondDollar === i + 1) {
+          return { ok: false, reason: syntaxErr };
+        }
+      }
+    }
+
+    // PostgreSQL Unicode escape identifier: U&"..." [UESCAPE 'c']
+    if (dialect === "postgres" && (ch === "U" || ch === "u") && sql[i + 1] === "&" && sql[i + 2] === '"') {
+      i += 3;
+      let closed = false;
+      let rawVal = "";
+      while (i < len) {
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') {
+            rawVal += '"';
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        rawVal += sql[i];
+        i += 1;
+      }
+      if (!closed) return { ok: false, reason: syntaxErr };
+
+      let escapeChar = "\\";
+      const afterIdent = skipPgTrivia(sql, i);
+      if (afterIdent === null) return { ok: false, reason: syntaxErr };
+      if (afterIdent < len && isIdentStart(sql[afterIdent], "postgres")) {
+        let wordEnd = afterIdent + 1;
+        while (wordEnd < len && isIdentPart(sql[wordEnd], "postgres")) wordEnd += 1;
+        if (sql.slice(afterIdent, wordEnd).toUpperCase() === "UESCAPE") {
+          const escStrPos = skipPgTrivia(sql, wordEnd);
+          if (escStrPos === null || escStrPos >= len || sql[escStrPos] !== "'") {
+            return { ok: false, reason: syntaxErr };
+          }
+          let k = escStrPos + 1;
+          let escClosed = false;
+          let escVal = "";
+          while (k < len) {
+            if (sql[k] === "'") {
+              if (sql[k + 1] === "'") {
+                escVal += "'";
+                k += 2;
+                continue;
+              }
+              k += 1;
+              escClosed = true;
+              break;
+            }
+            escVal += sql[k];
+            k += 1;
+          }
+          if (!escClosed || escVal.length !== 1) {
+            return { ok: false, reason: syntaxErr };
+          }
+          escapeChar = escVal;
+          i = k;
+        }
+      }
+
+      const decoded = decodePgUnicodeIdent(rawVal, escapeChar);
+      if (decoded === null) return { ok: false, reason: syntaxErr };
+      tokens.push({ kind: "quoted_ident", value: decoded });
+      nonLiteralParts.push(`"${decoded}"`);
+      continue;
     }
 
     // PostgreSQL escape string literal: E'...' or e'...'
@@ -308,7 +541,7 @@ function scanSql(sql: string, dialect: "postgres" | "mysql" | "clickhouse"): Sca
       let closed = false;
       let val = "";
       while (i < len) {
-        if (dialect === "mysql" && sql[i] === "\\") {
+        if ((dialect === "mysql" || dialect === "clickhouse") && sql[i] === "\\") {
           if (i + 1 < len) val += sql[i + 1];
           i += 2;
           continue;
@@ -343,6 +576,11 @@ function scanSql(sql: string, dialect: "postgres" | "mysql" | "clickhouse"): Sca
       let closed = false;
       let val = "";
       while (i < len) {
+        if (dialect === "clickhouse" && sql[i] === "\\") {
+          if (i + 1 < len) val += sql[i + 1];
+          i += 2;
+          continue;
+        }
         if (sql[i] === "`") {
           if (sql[i + 1] === "`") {
             val += "`";
@@ -363,10 +601,10 @@ function scanSql(sql: string, dialect: "postgres" | "mysql" | "clickhouse"): Sca
     }
 
     // Unquoted word / identifier
-    if (isIdentStart(ch)) {
+    if (isIdentStart(ch, dialect)) {
       const start = i;
       i += 1;
-      while (i < len && isIdentPart(sql[i])) i += 1;
+      while (i < len && isIdentPart(sql[i], dialect)) i += 1;
       const word = sql.slice(start, i);
       tokens.push({ kind: "word", value: word });
       nonLiteralParts.push(word);
@@ -390,7 +628,7 @@ function scanSql(sql: string, dialect: "postgres" | "mysql" | "clickhouse"): Sca
     i += 1;
   }
 
-  return { ok: true, tokens, nonLiteralText: nonLiteralParts.join("") };
+  return { ok: true, tokens, nonLiteralText: nonLiteralParts.join(" ") };
 }
 
 function parsePgExplainBool(tok: Token): boolean | null {

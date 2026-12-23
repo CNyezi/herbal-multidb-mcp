@@ -8,7 +8,7 @@ type QueryResultShape = {
 };
 
 interface ClientScript {
-  onQuery?: (sql: string) => Promise<QueryResultShape>;
+  onQuery?: (sql: string, queryMode?: string) => Promise<QueryResultShape>;
   emitErrorDuringQuery?: Error;
 }
 
@@ -17,6 +17,7 @@ const poolQueries: string[] = [];
 const connectCalls: number[] = [];
 const clientEvents: Array<{
   queries: string[];
+  queryArgs: Array<string | { text: string; queryMode?: string }>;
   releasedWith: Array<unknown>;
   errorListenerCount: number;
   removedErrorListeners: number;
@@ -28,6 +29,7 @@ function makeMockClient(script: ClientScript) {
   const listeners = new Map<string, Array<(err: Error) => void>>();
   const record = {
     queries: [] as string[],
+    queryArgs: [] as Array<string | { text: string; queryMode?: string }>,
     releasedWith: [] as unknown[],
     errorListenerCount: 0,
     removedErrorListeners: 0,
@@ -49,15 +51,18 @@ function makeMockClient(script: ClientScript) {
         record.removedErrorListeners += 1;
       }
     },
-    async query(sql: string): Promise<QueryResultShape> {
+    async query(sqlOrConfig: string | { text: string; queryMode?: string }): Promise<QueryResultShape> {
+      const sql = typeof sqlOrConfig === "string" ? sqlOrConfig : sqlOrConfig.text;
+      const queryMode = typeof sqlOrConfig === "string" ? undefined : sqlOrConfig.queryMode;
       record.queries.push(sql);
+      record.queryArgs.push(sqlOrConfig);
       if (script.emitErrorDuringQuery && sql !== "BEGIN READ ONLY" && sql !== "ROLLBACK") {
         for (const fn of listeners.get("error") ?? []) {
           fn(script.emitErrorDuringQuery);
         }
       }
       if (script.onQuery) {
-        return script.onQuery(sql);
+        return script.onQuery(sql, queryMode);
       }
       return { fields: [{ name: "ok" }], rows: [{ ok: 1 }], rowCount: 1 };
     },
@@ -156,12 +161,17 @@ describe("postgres read-only transaction guard", () => {
     await closePostgresPools();
   });
 
-  it("runs read-only queries on one dedicated client with BEGIN READ ONLY and ROLLBACK", async () => {
+  it("runs read-only queries on one dedicated client with BEGIN READ ONLY, extended queryMode, and ROLLBACK", async () => {
     const res = await queryPostgres("test:pg-ro", baseConfig, "SELECT 1 AS ok");
     expect(res).toEqual({ columns: ["ok"], rows: [{ ok: 1 }], rowCount: 1 });
     expect(poolQueries).toEqual([]);
     expect(connectCalls).toHaveLength(1);
     expect(clientEvents[0].queries).toEqual(["BEGIN READ ONLY", "SELECT 1 AS ok", "ROLLBACK"]);
+    expect(clientEvents[0].queryArgs).toEqual([
+      "BEGIN READ ONLY",
+      { text: "SELECT 1 AS ok", queryMode: "extended" },
+      "ROLLBACK",
+    ]);
     expect(clientEvents[0].releasedWith).toEqual([undefined]);
     expect(clientEvents[0].removedErrorListeners).toBe(clientEvents[0].errorListenerCount);
   });
