@@ -43,6 +43,11 @@ vi.mock("mysql2/promise", () => ({
       const record = { opts, ended: false };
       mysqlCalls.push(record);
       return {
+        getConnection: async () => ({
+          query: async () => [[{ ok: 1 }], [{ name: "ok" }]],
+          release: () => {},
+          destroy: () => {},
+        }),
         query: async () => [[{ ok: 1 }], [{ name: "ok" }]],
         end: async () => {
           record.ended = true;

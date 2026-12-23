@@ -113,6 +113,13 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreS
         ('viewer', '{"active":false}'::jsonb, '7d', 30);
       CREATE TABLE ro_guard_marker (marker text PRIMARY KEY);
       INSERT INTO ro_guard_marker (marker) VALUES ('${EXPECTED_MARKER}');
+      CREATE FUNCTION admin.insert_role_fn(p_name text) RETURNS integer
+      LANGUAGE plpgsql AS $$
+      BEGIN
+        INSERT INTO admin.admin_roles (name) VALUES (p_name);
+        RETURN 1;
+      END;
+      $$;
       DROP ROLE IF EXISTS "${SUITE_TIMEOUT_ROLE}";
       CREATE ROLE "${SUITE_TIMEOUT_ROLE}" LOGIN PASSWORD 'ro_timeout_pass';
       GRANT USAGE ON SCHEMA admin, public TO "${SUITE_TIMEOUT_ROLE}";
@@ -291,15 +298,17 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreS
     ]);
   });
 
-  it("executes EXPLAIN on single SELECT and blocks invalid EXPLAIN forms without sending to PG", async () => {
+  it("executes all PG EXPLAIN options (incl. JSON, ANALYZE, plain DML) and blocks invalid EXPLAIN forms", async () => {
     const before = await snapshotRoles();
 
+    // Plain EXPLAIN
     const plan = await callQuery("ro-pg", "EXPLAIN SELECT * FROM admin.admin_roles");
     expect(plan.isError).toBe(false);
     const parsedPlan = JSON.parse(plan.text) as { columns: string[]; rows: Array<Record<string, unknown>> };
     expect(parsedPlan.columns).toEqual(["QUERY PLAN"]);
     expect(parsedPlan.rows.length).toBeGreaterThan(0);
 
+    // Lowercase + multiline + FILTER
     const planLower = await callQuery(
       "ro-pg",
       "  explain\n\tSELECT count(*) FILTER (WHERE id > 1) AS n FROM admin.admin_roles",
@@ -307,24 +316,102 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreS
     expect(planLower.isError).toBe(false);
     expect(JSON.parse(planLower.text).columns).toEqual(["QUERY PLAN"]);
 
+    // EXPLAIN ANALYZE, VERBOSE, ANALYZE VERBOSE
+    const planAnalyze = await callQuery("ro-pg", "EXPLAIN ANALYZE SELECT * FROM admin.admin_roles");
+    expect(planAnalyze.isError).toBe(false);
+    expect(planAnalyze.text).toMatch(/Execution Time/i);
+
+    const planVerbose = await callQuery("ro-pg", "EXPLAIN VERBOSE SELECT * FROM admin.admin_roles");
+    expect(planVerbose.isError).toBe(false);
+    expect(planVerbose.text).toMatch(/Output:/i);
+
+    const planAnalyzeVerbose = await callQuery(
+      "ro-pg",
+      "EXPLAIN ANALYZE VERBOSE SELECT * FROM admin.admin_roles",
+    );
+    expect(planAnalyzeVerbose.isError).toBe(false);
+    expect(planAnalyzeVerbose.text).toMatch(/Execution Time/i);
+    expect(planAnalyzeVerbose.text).toMatch(/Output:/i);
+
+    // EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) — verify valid JSON plan structure
+    const planJson = await callQuery(
+      "ro-pg",
+      "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM admin.admin_roles",
+    );
+    expect(planJson.isError).toBe(false);
+    const jsonRows = JSON.parse(planJson.text).rows as Array<{ "QUERY PLAN": unknown }>;
+    const rawPlan = jsonRows[0]["QUERY PLAN"];
+    const planDoc = (typeof rawPlan === "string" ? JSON.parse(rawPlan) : rawPlan) as Array<
+      Record<string, unknown>
+    >;
+    expect(Array.isArray(planDoc)).toBe(true);
+    expect(planDoc[0]).toHaveProperty("Plan");
+    expect(planDoc[0]).toHaveProperty("Execution Time");
+
+    // Mixed case, newlines, ON/OFF/TRUE/FALSE, extended PG 17 options
+    const planFullOpts = await callQuery(
+      "ro-pg",
+      `eXpLaIn
+        (AnAlYzE oN, vErBoSe OfF, cOsTs TrUe, tImInG fAlSe,
+         sUmMaRy TrUe, bUfFeRs On, sEtTiNgS oN, wAl OfF,
+         mEmOrY oN, sErIaLiZe NoNe, fOrMaT jSoN)
+      SELECT * FROM admin.admin_roles`,
+    );
+    expect(planFullOpts.isError).toBe(false);
+    const fullRows = JSON.parse(planFullOpts.text).rows as Array<{ "QUERY PLAN": unknown }>;
+    const fullDoc = (
+      typeof fullRows[0]["QUERY PLAN"] === "string"
+        ? JSON.parse(fullRows[0]["QUERY PLAN"])
+        : fullRows[0]["QUERY PLAN"]
+    ) as Array<Record<string, unknown>>;
+    expect(fullDoc[0]).toHaveProperty("Plan");
+
+    // GENERIC_PLAN option
+    const planGeneric = await callQuery(
+      "ro-pg",
+      "EXPLAIN (GENERIC_PLAN TRUE) SELECT * FROM admin.admin_roles",
+    );
+    expect(planGeneric.isError).toBe(false);
+    expect(JSON.parse(planGeneric.text).columns).toEqual(["QUERY PLAN"]);
+
+    // Plain EXPLAIN with INSERT / UPDATE / DELETE returns plan without executing writes
     for (const sql of [
-      "EXPLAIN INSERT INTO admin.admin_roles (name) VALUES ('bad')",
+      "EXPLAIN INSERT INTO admin.admin_roles (name) VALUES ('plan-only')",
+      "EXPLAIN UPDATE admin.admin_roles SET name = 'plan-only' WHERE id = 1",
       "EXPLAIN DELETE FROM admin.admin_roles WHERE id = 1",
+      "EXPLAIN (ANALYZE FALSE) INSERT INTO admin.admin_roles (name) VALUES ('plan-only')",
     ]) {
       const res = await callQuery("ro-pg", sql);
-      expect(res.isError).toBe(true);
-      expect(res.text).toMatch(/^BLOCKED: Statement type /);
+      expect(res.isError, sql).toBe(false);
+      expect(JSON.parse(res.text).columns).toEqual(["QUERY PLAN"]);
     }
 
+    // Tool-blocked: EXPLAIN ANALYZE with INSERT / UPDATE / DELETE / CREATE TABLE AS
     for (const sql of [
-      "EXPLAIN ANALYZE SELECT * FROM admin.admin_roles",
-      "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM admin.admin_roles",
+      "EXPLAIN ANALYZE INSERT INTO admin.admin_roles (name) VALUES ('bad')",
+      "EXPLAIN ANALYZE UPDATE admin.admin_roles SET name = 'bad' WHERE id = 1",
+      "EXPLAIN ANALYZE DELETE FROM admin.admin_roles WHERE id = 1",
+      "EXPLAIN ANALYZE CREATE TABLE t_copy AS SELECT * FROM admin.admin_roles",
+      "EXPLAIN (ANALYZE ON) DELETE FROM admin.admin_roles WHERE id = 1",
+    ]) {
+      const res = await callQuery("ro-pg", sql);
+      expect(res.isError, sql).toBe(true);
+      expect(res.text, sql).toMatch(/^BLOCKED: Statement type /);
+    }
+
+    // Tool-blocked: nested EXPLAIN, malformed prefixes, unknown command
+    for (const sql of [
       "EXPLAIN EXPLAIN SELECT * FROM admin.admin_roles",
+      "EXPLAIN (ANALYZE) EXPLAIN SELECT * FROM admin.admin_roles",
+      "EXPLAIN () SELECT 1",
+      "EXPLAIN (ANALYZE BUFFERS) SELECT 1",
+      "EXPLAIN (UNKNOWN_OPT) SELECT 1",
+      "EXPLAIN VERBOSE ANALYZE SELECT 1",
       "FROBNICATE TABLE admin.admin_roles",
     ]) {
       const res = await callQuery("ro-pg", sql);
-      expect(res.isError).toBe(true);
-      expect(res.text).toBe("BLOCKED: 看不懂这种写法，未执行");
+      expect(res.isError, sql).toBe(true);
+      expect(res.text, sql).toBe("BLOCKED: 看不懂这种写法，未执行");
     }
 
     const multi = await callQuery("ro-pg", "EXPLAIN SELECT 1; DROP TABLE admin.admin_roles");
@@ -335,40 +422,133 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreS
     expect(await countIdleInTx()).toBe(0);
   });
 
-  it("blocks INSERT/UPDATE/DELETE, writable WITH, SELECT INTO, multi-statement, and DROP/TRUNCATE", async () => {
-    const before = await snapshotRoles();
+  it("executes PG VALUES, TABLE, SHOW, WITH ORDINALITY, LATERAL, pg_stat_activity, pg_locks, and config views", async () => {
+    const vals = await callQuery("ro-pg", "VALUES (1, 'a'), (2, 'b')");
+    expect(vals.isError).toBe(false);
+    expect(JSON.parse(vals.text).rows).toEqual([
+      { column1: 1, column2: "a" },
+      { column1: 2, column2: "b" },
+    ]);
 
-    // Blocked by sql-guard in read-only mode
+    const tbl = await callQuery("ro-pg", "TABLE admin.admin_roles");
+    expect(tbl.isError).toBe(false);
+    expect(JSON.parse(tbl.text).rows).toHaveLength(3);
+
+    const showWm = await callQuery("ro-pg", "SHOW work_mem");
+    expect(showWm.isError).toBe(false);
+    expect(JSON.parse(showWm.text).rows[0].work_mem).toBeTruthy();
+
+    const showAll = await callQuery("ro-pg", "SHOW ALL");
+    expect(showAll.isError).toBe(false);
+    expect(JSON.parse(showAll.text).rows.length).toBeGreaterThan(50);
+
+    const curSetting = await callQuery("ro-pg", "SELECT current_setting('work_mem') AS wm");
+    expect(curSetting.isError).toBe(false);
+    expect(JSON.parse(curSetting.text).rows[0].wm).toBe(JSON.parse(showWm.text).rows[0].work_mem);
+
+    const pgSettings = await callQuery(
+      "ro-pg",
+      "SELECT name, setting FROM pg_settings WHERE name = 'work_mem'",
+    );
+    expect(pgSettings.isError).toBe(false);
+    expect(JSON.parse(pgSettings.text).rows).toHaveLength(1);
+
+    const ord = await callQuery(
+      "ro-pg",
+      "SELECT val, ord::int FROM unnest(ARRAY['x', 'y']) WITH ORDINALITY AS t(val, ord)",
+    );
+    expect(ord.isError).toBe(false);
+    expect(JSON.parse(ord.text).rows).toEqual([
+      { val: "x", ord: 1 },
+      { val: "y", ord: 2 },
+    ]);
+
+    const lat = await callQuery(
+      "ro-pg",
+      "SELECT r.id, x.v FROM admin.admin_roles r, LATERAL (SELECT upper(r.name) AS v) x ORDER BY r.id",
+    );
+    expect(lat.isError).toBe(false);
+    expect(JSON.parse(lat.text).rows).toEqual([
+      { id: 1, v: "ROOT" },
+      { id: 2, v: "OPS" },
+      { id: 3, v: "VIEWER" },
+    ]);
+
+    const act = await callQuery(
+      "ro-pg",
+      "SELECT pid, state FROM pg_stat_activity WHERE datname = current_database() LIMIT 5",
+    );
+    expect(act.isError).toBe(false);
+    expect(JSON.parse(act.text).rows.length).toBeGreaterThan(0);
+
+    const locks = await callQuery("ro-pg", "SELECT locktype, mode FROM pg_locks LIMIT 5");
+    expect(locks.isError).toBe(false);
+    expect(JSON.parse(locks.text).rows.length).toBeGreaterThan(0);
+    expect(await countIdleInTx()).toBe(0);
+  });
+
+  it("blocks writes (tool vs DB), table-writing function, comment-hidden writes, and config mutations without residue", async () => {
+    const before = await snapshotRoles();
+    const wmBeforeRo = JSON.parse(
+      (await callQuery("ro-pg", "SELECT current_setting('work_mem') AS wm")).text,
+    ).rows[0].wm as string;
+    const wmBeforeAdmin = (
+      await adminPool.query<{ wm: string }>("SELECT current_setting('work_mem') AS wm")
+    ).rows[0].wm;
+
+    // Tool-blocked in read-only mode
     for (const sql of [
       "INSERT INTO admin.admin_roles (name) VALUES ('bad')",
       "UPDATE admin.admin_roles SET name = 'bad' WHERE id = 1",
       "DELETE FROM admin.admin_roles WHERE id = 1",
+      "/* comment */ INSERT INTO admin.admin_roles (name) VALUES ('bad')",
+      "-- comment\nDELETE FROM admin.admin_roles WHERE id = 1",
+      "/* outer /* inner */ */ UPDATE admin.admin_roles SET name = 'bad'",
     ]) {
       const res = await callQuery("ro-pg", sql);
-      expect(res.isError).toBe(true);
-      expect(res.text).toMatch(/^BLOCKED: Statement type /);
+      expect(res.isError, sql).toBe(true);
+      expect(res.text, sql).toMatch(/^BLOCKED: Statement type /);
     }
 
-    // Writable WITH and unqualified SELECT INTO pass top-level check (no layer-by-layer inspection),
-    // and are rejected by Stage 1's PG BEGIN READ ONLY transaction
+    // Tool-blocked config mutations: SET, ALTER SYSTEM, set_config() (unqualified & schema-qualified)
+    for (const sql of [
+      "SET work_mem = '64MB'",
+      "ALTER SYSTEM SET work_mem = '64MB'",
+      "SELECT set_config('work_mem', '64MB', false)",
+      "SELECT pg_catalog.set_config('work_mem', '64MB', false)",
+      'SELECT "pg_catalog"."set_config"(\'work_mem\', \'64MB\', false)',
+    ]) {
+      const res = await callQuery("ro-pg", sql);
+      expect(res.isError, sql).toBe(true);
+      expect(res.text, sql).toMatch(/^BLOCKED:/);
+    }
+
+    // Verify zero config residue on same ro-pg connection and independent adminPool
+    const wmAfterRo = JSON.parse(
+      (await callQuery("ro-pg", "SELECT current_setting('work_mem') AS wm")).text,
+    ).rows[0].wm as string;
+    const wmAfterAdmin = (
+      await adminPool.query<{ wm: string }>("SELECT current_setting('work_mem') AS wm")
+    ).rows[0].wm;
+    expect(wmAfterRo).toBe(wmBeforeRo);
+    expect(wmAfterAdmin).toBe(wmBeforeAdmin);
+
+    // DB-blocked by BEGIN READ ONLY: writable WITH, EXPLAIN ANALYZE writable WITH,
+    // table-writing function, and SELECT INTO (both unqualified and schema-qualified)
     for (const sql of [
       "WITH c AS (INSERT INTO admin.admin_roles (name) VALUES ('cte-ins') RETURNING id) SELECT * FROM c",
       "WITH c AS (UPDATE admin.admin_roles SET name = 'cte-upd' WHERE id = 1 RETURNING id) SELECT * FROM c",
       "WITH c AS (DELETE FROM admin.admin_roles WHERE id = 1 RETURNING id) SELECT * FROM c",
+      "EXPLAIN ANALYZE WITH c AS (INSERT INTO admin.admin_roles (name) VALUES ('cte-exp') RETURNING id) SELECT * FROM c",
+      "SELECT admin.insert_role_fn('fn-write')",
+      "EXPLAIN ANALYZE SELECT admin.insert_role_fn('fn-exp-write')",
       "SELECT * INTO ro_items_copy FROM admin.admin_roles",
+      "SELECT * INTO admin.admin_roles_copy FROM admin.admin_roles",
     ]) {
       const res = await callQuery("ro-pg", sql);
-      expect(res.isError).toBe(true);
-      expect(res.text).toMatch(/read-only transaction/i);
+      expect(res.isError, sql).toBe(true);
+      expect(res.text, sql).toMatch(/read-only transaction/i);
     }
-
-    // Schema-qualified SELECT INTO fails PG parser and is stopped before hitting PG
-    const qualifiedInto = await callQuery(
-      "ro-pg",
-      "SELECT * INTO admin.admin_roles_copy FROM admin.admin_roles",
-    );
-    expect(qualifiedInto.isError).toBe(true);
-    expect(qualifiedInto.text).toBe("BLOCKED: 看不懂这种写法，未执行");
 
     const copyTbl = await adminPool.query<{ tbl1: string | null; tbl2: string | null }>(
       "SELECT to_regclass('public.ro_items_copy')::text AS tbl1, to_regclass('admin.admin_roles_copy')::text AS tbl2",

@@ -246,11 +246,13 @@ describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
     const pidRes = await queryPostgres(killKey, killCfg, "SELECT pg_backend_pid() AS pid");
     const firstPid = pidRes.rows[0].pid as number;
 
-    const sleepPromise = queryPostgres(
+    const sleepResult = queryPostgres(
       killKey,
       killCfg,
       `SELECT pg_sleep(5) /* ${appName} */`,
-    );
+    )
+      .then(() => ({ ok: true as const, err: null }))
+      .catch((err: unknown) => ({ ok: false as const, err }));
 
     // Wait briefly until the backend is running pg_sleep, then terminate it from adminPool
     let killed = false;
@@ -269,7 +271,9 @@ describe.skipIf(!shouldRun)("postgres real isolated DB read-only guard", () => {
     }
     expect(killed).toBe(true);
 
-    await expect(sleepPromise).rejects.toMatchObject({ code: "57P01" });
+    const outcome = await sleepResult;
+    expect(outcome.ok).toBe(false);
+    expect(outcome.err).toMatchObject({ code: "57P01" });
 
     const recovered = await queryPostgres(killKey, killCfg, "SELECT pg_backend_pid() AS pid");
     const secondPid = recovered.rows[0].pid as number;
