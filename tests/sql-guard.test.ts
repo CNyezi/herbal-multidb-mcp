@@ -670,15 +670,62 @@ describe("validateSql", () => {
         "SELECT 1 # \r'\n INTO OUTFILE '/tmp/leak.txt' -- '",
         // No-space string literal before INTO OUTFILE
         "SELECT 'a'INTO OUTFILE '/tmp/leak.txt'",
+        // Scientific-notation number immediately before INTO OUTFILE / DUMPFILE (raw-text check)
+        "SELECT 1e5INTO OUTFILE '/tmp/leak3.txt'",
+        "SELECT 1.5e1INTO OUTFILE '/tmp/leak4.txt'",
+        "SELECT 1e5INTO DUMPFILE '/tmp/leak_dump.txt'",
+        "SELECT 1.5e1INTO DuMpFiLe '/tmp/leak_dump2.txt'",
+        "SELECT 1e5INTO OuTfIlE '/tmp/leak_case.txt'",
+        "SELECT 1e5INTO /* c */ OUTFILE '/tmp/leak_cmt.txt'",
+        "SELECT 1e5INTO\nOUTFILE '/tmp/leak_nl.txt'",
+        "SELECT 1 INTO /* c */ DUMPFILE '/tmp/leak_cmt_d.txt'",
+        "SELECT 1 INTO\nDUMPFILE '/tmp/leak_nl_d.txt'",
+        "SELECT LoAd_FiLe('/etc/passwd')",
+        "LOAD DATA INFILE '/tmp/x' INTO TABLE users",
+        "LoAd /* c */ DaTa INFILE '/tmp/x' INTO TABLE users",
+        "LOAD XML INFILE '/tmp/x' INTO TABLE users",
+        "LoAd\nXmL INFILE '/tmp/x' INTO TABLE users",
       ]) {
         expect(validateSql(sql, false, "mysql").ok, sql).toBe(false);
       }
 
-      // Benign MySQL --1 arithmetic and \v whitespace remain allowed
+      // Error message explicitly identifies which file I/O keyword was matched
+      expect(validateSql("SELECT 1e5INTO OuTfIlE '/tmp/leak3.txt'", false, "mysql")).toEqual({
+        ok: false,
+        reason: 'File I/O keyword "OUTFILE" is not allowed in MySQL read-only mode.',
+      });
+      expect(validateSql("SELECT 1e5INTO DuMpFiLe '/tmp/leak.txt'", false, "mysql")).toEqual({
+        ok: false,
+        reason: 'File I/O keyword "DUMPFILE" is not allowed in MySQL read-only mode.',
+      });
+      expect(validateSql("SELECT LoAd_FiLe('/etc/passwd')", false, "mysql")).toEqual({
+        ok: false,
+        reason: 'File I/O keyword "LOAD_FILE" is not allowed in MySQL read-only mode.',
+      });
+      expect(validateSql("LOAD /* c */ DATA INFILE '/tmp/x' INTO TABLE users", false, "mysql")).toEqual({
+        ok: false,
+        reason: 'File I/O keyword "LOAD DATA" is not allowed in MySQL read-only mode.',
+      });
+      expect(validateSql("LOAD XML INFILE '/tmp/x' INTO TABLE users", false, "mysql")).toEqual({
+        ok: false,
+        reason: 'File I/O keyword "LOAD XML" is not allowed in MySQL read-only mode.',
+      });
+      // String containing standalone keyword is intentionally rejected on MySQL read-only,
+      // while PG, ClickHouse, and allowWrite remain unchanged
+      expect(validateSql("SELECT 'OUTFILE' AS s", false, "mysql")).toEqual({
+        ok: false,
+        reason: 'File I/O keyword "OUTFILE" is not allowed in MySQL read-only mode.',
+      });
+      expect(validateSql("SELECT 'OUTFILE' AS s", false, "postgres")).toEqual({ ok: true });
+      expect(validateSql("SELECT 'OUTFILE' AS s", false, "clickhouse")).toEqual({ ok: true });
+      expect(validateSql("SELECT 'OUTFILE' AS s", true, "mysql")).toEqual({ ok: true });
+
+      // Longer identifiers containing keyword substrings, --1 arithmetic, and \v whitespace remain allowed
       for (const sql of [
         "SELECT 5--1 AS v",
         "SELECT\v1 AS v",
         "SELECT 1 --\vcomment\n",
+        "SELECT outfile_name, my_outfile, dumpfile_path, load_file_name, load_data_flag, load_xml_col FROM users",
       ]) {
         expect(validateSql(sql, false, "mysql"), sql).toEqual({ ok: true });
       }

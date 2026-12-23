@@ -447,11 +447,25 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated MySQL", 
     const leakOutfile = `${outDir}/herbal_rework_leak_out_${process.pid}.txt`;
     const leakDumpfile = `${outDir}/herbal_rework_leak_dump_${process.pid}.txt`;
     const leakCrOutfile = `${outDir}/herbal_rework_leak_cr_${process.pid}.txt`;
+    const leakSci1 = `${outDir}/herbal_rework_leak3_${process.pid}.txt`;
+    const leakSci2 = `${outDir}/herbal_rework_leak4_${process.pid}.txt`;
+    const leakSciDump = `${outDir}/herbal_rework_leak_sci_dump_${process.pid}.txt`;
+    const leakMixedCase = `${outDir}/herbal_rework_leak_case_${process.pid}.txt`;
+    const leakCmtNl = `${outDir}/herbal_rework_leak_cmtnl_${process.pid}.txt`;
 
-    // Benign --1 arithmetic works in MySQL (5 - (-1) = 6)
+    // Benign --1 arithmetic and longer column names like outfile_name remain allowed
     const arithRes = await callQuery("ro-mysql", "SELECT 5--1 AS v");
     expect(arithRes.isError, arithRes.text).toBe(false);
     expect(Number(JSON.parse(arithRes.text).rows[0].v)).toBe(6);
+
+    const colNameRes = await callQuery(
+      "ro-mysql",
+      "SELECT 1 AS outfile_name, 2 AS dumpfile_col, 3 AS load_file_path",
+    );
+    expect(colNameRes.isError, colNameRes.text).toBe(false);
+    expect(JSON.parse(colNameRes.text).rows).toEqual([
+      { outfile_name: 1, dumpfile_col: 2, load_file_path: 3 },
+    ]);
 
     // Tool-blocked statements
     for (const sql of [
@@ -472,6 +486,18 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated MySQL", 
       `SELECT 5--1 INTO DUMPFILE '${leakDumpfile}'`,
       `SELECT 1 -- \r'\n INTO OUTFILE '${leakCrOutfile}' -- '`,
       `SELECT 1 # \r'\n INTO OUTFILE '${leakCrOutfile}' -- '`,
+      `SELECT 1e5INTO OUTFILE '${leakSci1}'`,
+      `SELECT 1.5e1INTO OUTFILE '${leakSci2}'`,
+      `SELECT 1e5INTO DUMPFILE '${leakSciDump}'`,
+      `SELECT 1.5e1INTO OuTfIlE '${leakMixedCase}'`,
+      `SELECT 1e5INTO DuMpFiLe '${leakMixedCase}'`,
+      `SELECT 1e5INTO /* c */ OUTFILE '${leakCmtNl}'`,
+      `SELECT 1.5e1INTO\nOUTFILE '${leakCmtNl}'`,
+      `SELECT 1 INTO /* c */ DUMPFILE '${leakCmtNl}'`,
+      `SELECT 1 INTO\nDUMPFILE '${leakCmtNl}'`,
+      "SELECT LoAd_FiLe('/etc/passwd')",
+      `LOAD DATA INFILE '${leakSci1}' INTO TABLE items`,
+      `LOAD XML INFILE '${leakSci1}' INTO TABLE items`,
       "/*! INSERT INTO items (name, meta) VALUES ('exec-cmt', '{}') */",
       "/*!50000 UPDATE items SET name = 'exec-cmt' WHERE id = 1 */",
       "/* comment */ INSERT INTO items (name, meta) VALUES ('cmt-ins', '{}')",
@@ -490,7 +516,16 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated MySQL", 
     }
 
     // Confirm none of the OUTFILE/DUMPFILE paths were created on the MySQL host
-    for (const filePath of [leakOutfile, leakDumpfile, leakCrOutfile]) {
+    for (const filePath of [
+      leakOutfile,
+      leakDumpfile,
+      leakCrOutfile,
+      leakSci1,
+      leakSci2,
+      leakSciDump,
+      leakMixedCase,
+      leakCmtNl,
+    ]) {
       const [loaded] = await adminPool.query<mysql.RowDataPacket[]>("SELECT LOAD_FILE(?) AS content", [
         filePath,
       ]);

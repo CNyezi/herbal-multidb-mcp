@@ -15,6 +15,17 @@ const MULTI_STATEMENT_RE = /;\s*\S/;
 // or write arbitrary files on the DB host (SELECT ... INTO OUTFILE/DUMPFILE, load_file(),
 // LOAD DATA INFILE), so the statement-type allowlist alone would let them through.
 const FILE_IO_RE = /\b(INTO\s+(OUT|DUMP)FILE|LOAD_FILE|LOAD\s+DATA)\b/i;
+// MySQL read-only file I/O guard operates directly on raw SQL text without depending on
+// the lexer, so numeric/comment/quote edge cases (e.g. `1e5INTO OUTFILE`) cannot hide these keywords.
+const MYSQL_RO_FILE_IO_RE =
+  /\b(?:(OUTFILE|DUMPFILE|LOAD_FILE)|LOAD(?:\s|\/\*[\s\S]*?\*\/|--[\x00-\x20\x7f][^\n]*\n|#[^\n]*\n)+(DATA|XML))\b/i;
+
+function findMysqlReadOnlyFileIoKeyword(sql: string): string | null {
+  const match = MYSQL_RO_FILE_IO_RE.exec(sql);
+  if (!match) return null;
+  if (match[1]) return match[1].toUpperCase();
+  return `LOAD ${match[2].toUpperCase()}`;
+}
 
 const DANGEROUS_TYPES = new Set(["drop", "truncate"]);
 
@@ -951,13 +962,23 @@ function validateClickHouseExplain(tokens: Token[]): ValidationResult {
 }
 
 function validateReadOnlyByDialect(sql: string, dialect: "postgres" | "mysql" | "clickhouse"): ValidationResult {
+  if (dialect === "mysql") {
+    const fileIoKeyword = findMysqlReadOnlyFileIoKeyword(sql);
+    if (fileIoKeyword) {
+      return {
+        ok: false,
+        reason: `File I/O keyword "${fileIoKeyword}" is not allowed in MySQL read-only mode.`,
+      };
+    }
+  }
+
   const syntaxErr = dialect === "postgres" ? PG_SYNTAX_ERR : MYSQL_SYNTAX_ERR;
   const scanned = scanSql(sql, dialect);
   if (!scanned.ok) {
     return scanned;
   }
 
-  if (FILE_IO_RE.test(scanned.nonLiteralText)) {
+  if (dialect !== "mysql" && FILE_IO_RE.test(scanned.nonLiteralText)) {
     return {
       ok: false,
       reason: "File I/O (INTO OUTFILE/DUMPFILE, LOAD_FILE, LOAD DATA) is not allowed",
