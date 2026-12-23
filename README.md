@@ -9,7 +9,7 @@ Works with any MCP-compatible client: Claude Code, Cursor, Windsurf, Cline, Cont
 ## Features
 
 - **Multi-project** — organize database connections by project; auto-selects when only one project is configured
-- **Read-only by default** — SQL validated via AST parsing; only `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN` allowed. Set `allowWrite: true` per connection to enable writes (DROP/TRUNCATE always blocked)
+- **Read-only by default** — MySQL, PostgreSQL, and ClickHouse classify statements per dialect instead of relying on AST parsing, then execute them in database read-only mode (MySQL: `START TRANSACTION READ ONLY`; PostgreSQL: `BEGIN READ ONLY` with one statement per request; ClickHouse: `readonly=2`, or `1` when the account is fixed at `readonly=1`). Set `allowWrite: true` per connection to enable writes (`DROP`/`TRUNCATE` always blocked)
 - **Multi-database** — MySQL, PostgreSQL, ClickHouse, Redis, MongoDB in one server process
 - **TLS/SSL support** — MySQL, PostgreSQL, ClickHouse, and Redis all support `tls: true` for managed/cloud databases; verified by default, with an explicit `tlsRejectUnauthorized: false` opt-out
 - **SSH tunnel support** — any connection (`mysql`, `postgres`, `clickhouse`, `redis`, `mongo`) can tunnel through system `ssh` (reusing `~/.ssh/config`, `ssh-agent`, and `known_hosts`), with arbitrary `-o Key=Value` options and automatic tunnel rebuild on disconnect
@@ -144,20 +144,28 @@ Environment variables are interpolated at load time:
 
 ## Security
 
+In default read-only mode, MySQL, PostgreSQL, and ClickHouse do not rely on AST parsing. Instead, each query is classified by its dialect before being executed in database read-only mode:
+
+- **MySQL**: `START TRANSACTION READ ONLY`
+- **PostgreSQL**: `BEGIN READ ONLY`, accepting only one statement per request (via the extended query protocol); `set_config()` is blocked
+- **ClickHouse**: `readonly=2` (falls back to `readonly=1` when the account is fixed at `readonly=1`)
+
+Allowed read-only and diagnostic statements: `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `EXPLAIN`, `EXPLAIN ANALYZE` (MySQL/PostgreSQL — actually executes the query, so it is only allowed with `SELECT`/`WITH`/`VALUES`/`TABLE`), `DESCRIBE`/`DESC` (MySQL/ClickHouse), `EXISTS` (ClickHouse), and `CHECKSUM TABLE`/`TABLES` (MySQL).
+
 | Protection | Default | With `allowWrite: true` |
 |-----------|---------|------------------------|
-| SELECT / SHOW / DESCRIBE / EXPLAIN | Allowed | Allowed |
-| INSERT / UPDATE / DELETE | **Blocked** | Allowed |
-| DROP / TRUNCATE | **Blocked** | **Still blocked** |
+| Read-only queries & diagnostics (`SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `EXPLAIN`, `EXPLAIN ANALYZE` on queries, MySQL `CHECKSUM TABLE`, etc.) | Allowed | Allowed via AST parsing (if parseable and not `DROP`/`TRUNCATE`) |
+| `INSERT` / `UPDATE` / `DELETE` | **Blocked** | Allowed |
+| `DROP` / `TRUNCATE` | **Blocked** | **Still blocked** |
 | Multi-statement SQL (`;` injection) | **Blocked** | **Still blocked** |
-| File I/O (`INTO OUTFILE`/`DUMPFILE`, `LOAD_FILE`, `LOAD DATA`) | **Blocked** | **Still blocked** |
-| Unparseable SQL (fail-closed) | **Blocked** | **Blocked** |
+| File I/O | MySQL: `OUTFILE`, `DUMPFILE`, `LOAD_FILE`, `LOAD DATA`, `LOAD XML` **blocked** anywhere in query text (including strings); PG/ClickHouse: `INTO OUTFILE`/`DUMPFILE`, `LOAD_FILE`, `LOAD DATA` **blocked** outside strings | `INTO OUTFILE`/`DUMPFILE`, `LOAD_FILE`, `LOAD DATA` **still blocked** |
+| Unrecognized / unparseable SQL (fail-closed) | Unrecognized statement types **blocked** | Unparseable SQL **blocked** (still uses AST parsing) |
 | Redis write commands (SET, DEL, etc.) | **Blocked** | **Blocked** |
 | MongoDB writes | **Blocked** | **Blocked** |
 
 Table/collection names are validated against `[a-zA-Z_][a-zA-Z0-9_]*` to prevent injection.
 
-The SQL guard is **fail-closed**: any query the parser cannot analyze is rejected rather than allowed through.
+The SQL guard is **fail-closed**: in default read-only mode, unrecognized statement types are rejected; `allowWrite: true` connections still use the previous AST parser (`node-sql-parser`) and reject queries it cannot parse. Still, **using a read-only database account is strongly recommended** as defense in depth.
 
 ## Publishing
 

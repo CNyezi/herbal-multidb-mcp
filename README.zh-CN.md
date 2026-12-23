@@ -9,7 +9,7 @@
 ## 特性
 
 - **多项目管理** — 按项目组织数据库连接；仅一个项目时自动选中
-- **默认只读** — 通过 AST 解析验证 SQL，仅允许 `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN`。可按连接设置 `allowWrite: true` 开启写操作（DROP/TRUNCATE 始终禁止）
+- **默认只读** — MySQL、PostgreSQL、ClickHouse 不再靠 AST 解析判断，而是按各自方言识别语句类型，再由数据库以只读方式执行（MySQL：`START TRANSACTION READ ONLY`；PostgreSQL：`BEGIN READ ONLY` 且一次只收一条语句；ClickHouse：`readonly=2`，账号固定为 `readonly=1` 时用 `1`）。可按连接设置 `allowWrite: true` 开启写操作（`DROP`/`TRUNCATE` 始终禁止）
 - **多数据库** — 一个进程同时支持 MySQL、PostgreSQL、ClickHouse、Redis、MongoDB
 - **TLS/SSL 支持** — MySQL、PostgreSQL、ClickHouse、Redis 均支持 `tls: true`，默认校验证书，需要跳过校验时显式设置 `tlsRejectUnauthorized: false`
 - **SSH 隧道支持** — 所有数据库类型（MySQL、PostgreSQL、ClickHouse、Redis、MongoDB）均支持通过系统 `ssh` 建立本地端口转发，自动复用 `~/.ssh/config`、`ssh-agent` 与 `known_hosts`，支持透传 `-o Key=Value` 选项及断线自动重建
@@ -144,20 +144,28 @@ projects:
 
 ## 安全机制
 
+默认只读模式下，MySQL、PostgreSQL、ClickHouse 不再靠 AST 解析判断，而是按各自方言识别语句类型，再由数据库以只读方式执行：
+
+- **MySQL**：`START TRANSACTION READ ONLY`
+- **PostgreSQL**：`BEGIN READ ONLY`，且一次只收一条语句（通过 extended query 协议执行）；同时拦截 `set_config()`
+- **ClickHouse**：`readonly=2`（账号固定为 `readonly=1` 时自动改为 `readonly=1`）
+
+可用的只读与排查命令包括：`SELECT`、`WITH`、`VALUES`、`TABLE`、`SHOW`、`EXPLAIN`、`EXPLAIN ANALYZE`（MySQL/PostgreSQL，会真正执行查询，因此只能跟 `SELECT`/`WITH`/`VALUES`/`TABLE`）、`DESCRIBE`/`DESC`（MySQL/ClickHouse）、`EXISTS`（ClickHouse）、MySQL `CHECKSUM TABLE`/`TABLES`。
+
 | 保护项 | 默认模式 | `allowWrite: true` |
 |-------|---------|-------------------|
-| SELECT / SHOW / DESCRIBE / EXPLAIN | 允许 | 允许 |
-| INSERT / UPDATE / DELETE | **禁止** | 允许 |
-| DROP / TRUNCATE | **禁止** | **仍然禁止** |
+| 只读查询与排查命令（`SELECT`、`WITH`、`VALUES`、`TABLE`、`SHOW`、`EXPLAIN`、针对查询的 `EXPLAIN ANALYZE`、MySQL `CHECKSUM TABLE` 等） | 允许 | 沿用 AST 解析（可解析且非 `DROP`/`TRUNCATE` 时允许） |
+| `INSERT` / `UPDATE` / `DELETE` | **禁止** | 允许 |
+| `DROP` / `TRUNCATE` | **禁止** | **仍然禁止** |
 | 多语句 SQL（`;` 注入） | **禁止** | **仍然禁止** |
-| 文件 I/O（`INTO OUTFILE`/`DUMPFILE`、`LOAD_FILE`、`LOAD DATA`） | **禁止** | **仍然禁止** |
-| 无法解析的 SQL（fail-closed） | **禁止** | **禁止** |
+| 文件 I/O | MySQL：查询文本任何位置出现 `OUTFILE`、`DUMPFILE`、`LOAD_FILE`、`LOAD DATA`、`LOAD XML` 均**禁止**（包括字符串里）；PG/ClickHouse：字符串外出现 `INTO OUTFILE`/`DUMPFILE`、`LOAD_FILE`、`LOAD DATA` **禁止** | `INTO OUTFILE`/`DUMPFILE`、`LOAD_FILE`、`LOAD DATA` **仍然禁止** |
+| 无法识别 / 解析的 SQL（fail-closed） | 识别不出的语句类型**禁止** | 无法解析的 SQL **禁止**（仍沿用 AST 解析） |
 | Redis 写命令（SET、DEL 等） | **禁止** | **禁止** |
 | MongoDB 写操作 | **禁止** | **禁止** |
 
 表名/集合名经正则校验 `[a-zA-Z_][a-zA-Z0-9_]*`，防止注入。
 
-SQL 护栏采用 **fail-closed**：解析器无法分析的查询一律拒绝，而不是放行。
+SQL 护栏采用 **fail-closed**：默认只读模式下，识别不出的语句类型会直接拒绝；`allowWrite: true` 连接仍沿用原来的 AST 解析方式（`node-sql-parser`），无法解析的 SQL 会被拒绝。仍建议配合**只读数据库账号**使用。
 
 ## 发布
 
