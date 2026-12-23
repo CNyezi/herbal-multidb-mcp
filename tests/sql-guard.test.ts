@@ -167,48 +167,78 @@ describe("validateSql", () => {
       ).toEqual({ ok: true });
     });
 
-    it("allows leading EXPLAIN on a single PG SELECT (case/whitespace insensitive) and rejects invalid forms", () => {
-      // Valid single SELECT after leading EXPLAIN
-      expect(validateSql("EXPLAIN SELECT * FROM admin.admin_roles", false, "postgres")).toEqual({
-        ok: true,
-      });
-      expect(
-        validateSql(
-          "  explain\n\tSELECT count(*) FILTER (WHERE id > 1) AS n FROM admin.admin_roles",
-          false,
-          "postgres",
-        ),
-      ).toEqual({ ok: true });
-      expect(
-        validateSql("EXPLAIN WITH c AS (SELECT 1) SELECT * FROM c", false, "postgres"),
-      ).toEqual({ ok: true });
-      expect(validateSql("EXPLAIN SELECT now()::date AS d;", false, "postgres")).toEqual({
-        ok: true,
-      });
-
-      // Rejected non-SELECT statements after EXPLAIN
+    it("allows leading EXPLAIN with all valid PG options, plain EXPLAIN DML, and rejects invalid forms", () => {
+      // Valid single SELECT / WITH / VALUES / TABLE after leading EXPLAIN and options
       for (const sql of [
+        "EXPLAIN SELECT * FROM admin.admin_roles",
+        "  explain\n\tSELECT count(*) FILTER (WHERE id > 1) AS n FROM admin.admin_roles",
+        "EXPLAIN WITH c AS (SELECT 1) SELECT * FROM c",
+        "EXPLAIN SELECT now()::date AS d;",
+        "EXPLAIN ANALYZE SELECT 1",
+        "EXPLAIN ANALYSE SELECT 1",
+        "EXPLAIN VERBOSE SELECT 1",
+        "EXPLAIN ANALYZE VERBOSE SELECT 1",
+        "EXPLAIN\n  AnAlYzE\n  VeRbOsE\n  SELECT * FROM admin.admin_roles",
+        "EXPLAIN (ANALYZE, BUFFERS) SELECT 1",
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM admin.admin_roles",
+        "EXPLAIN(ANALYZE) SELECT 1",
+        "EXPLAIN (COSTS false) SELECT 1",
+        "EXPLAIN (ANALYZE ON, VERBOSE OFF, COSTS TRUE, TIMING FALSE, SUMMARY 1, BUFFERS 0) SELECT 1",
+        "EXPLAIN (SETTINGS true, WAL off, MEMORY on, GENERIC_PLAN false, SERIALIZE NONE, FORMAT YAML) SELECT 1",
+        "EXPLAIN (ANALYZE, SERIALIZE TEXT, FORMAT XML) SELECT 1",
+        "EXPLAIN (ANALYZE, SERIALIZE BINARY, FORMAT TEXT) SELECT 1",
+        "EXPLAIN (ANALYZE FALSE) INSERT INTO admin.admin_roles (name) VALUES ('x')",
+        "EXPLAIN (ANALYZE OFF) UPDATE admin.admin_roles SET name = 'x' WHERE id = 1",
+        "EXPLAIN (ANALYZE 0) DELETE FROM admin.admin_roles WHERE id = 1",
         "EXPLAIN INSERT INTO admin.admin_roles (name) VALUES ('x')",
         "EXPLAIN UPDATE admin.admin_roles SET name = 'x' WHERE id = 1",
         "EXPLAIN DELETE FROM admin.admin_roles WHERE id = 1",
-        "EXPLAIN DROP TABLE admin.admin_roles",
-        "EXPLAIN TRUNCATE TABLE admin.admin_roles",
-        "EXPLAIN SHOW search_path",
+        "EXPLAIN VERBOSE INSERT INTO admin.admin_roles (name) VALUES ('x')",
+        "EXPLAIN ANALYZE WITH c AS (SELECT 1) SELECT * FROM c",
+        "EXPLAIN ANALYZE VALUES (1, 'a')",
+        "EXPLAIN ANALYZE TABLE admin.admin_roles",
       ]) {
-        expect(validateSql(sql, false, "postgres").ok).toBe(false);
+        expect(validateSql(sql, false, "postgres"), sql).toEqual({ ok: true });
       }
 
-      // Rejected options, ANALYZE, nested EXPLAIN, bare EXPLAIN, and multi-statement
+      // Rejected EXPLAIN ANALYZE with DML/DDL and plain EXPLAIN with DDL/SHOW
       for (const sql of [
-        "EXPLAIN ANALYZE SELECT 1",
-        "EXPLAIN (ANALYZE, BUFFERS) SELECT 1",
-        "EXPLAIN (COSTS false) SELECT 1",
-        "EXPLAIN(ANALYZE) SELECT 1",
+        "EXPLAIN ANALYZE INSERT INTO admin.admin_roles (name) VALUES ('x')",
+        "EXPLAIN ANALYZE UPDATE admin.admin_roles SET name = 'x' WHERE id = 1",
+        "EXPLAIN ANALYZE DELETE FROM admin.admin_roles WHERE id = 1",
+        "EXPLAIN ANALYZE CREATE TABLE t_copy AS SELECT 1",
+        "EXPLAIN (ANALYZE, BUFFERS) INSERT INTO admin.admin_roles (name) VALUES ('x')",
+        "EXPLAIN (ANALYZE ON) DELETE FROM admin.admin_roles WHERE id = 1",
+        "EXPLAIN (ANALYSE TRUE) UPDATE admin.admin_roles SET name = 'x'",
+        "EXPLAIN (ANALYZE 1) CREATE TABLE t_copy AS SELECT 1",
+        "EXPLAIN DROP TABLE admin.admin_roles",
+        "EXPLAIN TRUNCATE TABLE admin.admin_roles",
+        "EXPLAIN CREATE TABLE t_copy AS SELECT 1",
+        "EXPLAIN SHOW search_path",
+      ]) {
+        expect(validateSql(sql, false, "postgres").ok, sql).toBe(false);
+      }
+
+      // Rejected nested EXPLAIN, bare EXPLAIN, malformed options/prefixes
+      for (const sql of [
         "EXPLAIN EXPLAIN SELECT 1",
+        "EXPLAIN (ANALYZE) EXPLAIN SELECT 1",
         "EXPLAIN",
         "EXPLAIN ;",
+        "EXPLAIN () SELECT 1",
+        "EXPLAIN (ANALYZE,) SELECT 1",
+        "EXPLAIN (, ANALYZE) SELECT 1",
+        "EXPLAIN (ANALYZE BUFFERS) SELECT 1",
+        "EXPLAIN (UNKNOWN_OPT) SELECT 1",
+        "EXPLAIN (ANALYZE MAYBE) SELECT 1",
+        "EXPLAIN (FORMAT CSV) SELECT 1",
+        "EXPLAIN (FORMAT) SELECT 1",
+        "EXPLAIN (ANALYZE SELECT 1",
+        "EXPLAIN VERBOSE ANALYZE SELECT 1",
+        "EXPLAIN ANALYZE (BUFFERS) SELECT 1",
+        "EXPLAIN (ANALYZE) VERBOSE SELECT 1",
       ]) {
-        expect(validateSql(sql, false, "postgres")).toEqual({
+        expect(validateSql(sql, false, "postgres"), sql).toEqual({
           ok: false,
           reason: "看不懂这种写法，未执行",
         });
@@ -221,14 +251,48 @@ describe("validateSql", () => {
       });
     });
 
+    it("allows PG read-only queries: VALUES, TABLE, SHOW, WITH ORDINALITY, LATERAL, pg_stat_activity, pg_locks, pg_settings, current_setting", () => {
+      for (const sql of [
+        "VALUES (1, 'a'), (2, 'b')",
+        "TABLE admin.admin_roles",
+        "SHOW work_mem",
+        "SHOW ALL",
+        "SELECT current_setting('work_mem')",
+        "SELECT name, setting FROM pg_settings WHERE name = 'work_mem'",
+        "SELECT * FROM unnest(ARRAY['a', 'b']) WITH ORDINALITY AS t(val, ord)",
+        "SELECT r.id, x.v FROM admin.admin_roles r, LATERAL (SELECT r.name AS v) x",
+        "SELECT pid, state FROM pg_stat_activity LIMIT 5",
+        "SELECT locktype, mode FROM pg_locks LIMIT 5",
+        "/* leading comment */ SELECT '; not multi'",
+        "-- leading comment\nSELECT $$a; b$$ AS s",
+      ]) {
+        expect(validateSql(sql, false, "postgres"), sql).toEqual({ ok: true });
+      }
+    });
+
+    it("blocks PG SET, ALTER SYSTEM, set_config() including schema-qualified/quoted, and comment-hidden writes", () => {
+      for (const sql of [
+        "SET work_mem = '64MB'",
+        "ALTER SYSTEM SET work_mem = '64MB'",
+        "SELECT set_config('work_mem', '64MB', false)",
+        "SELECT pg_catalog.set_config('work_mem', '64MB', false)",
+        'SELECT "pg_catalog"."set_config"(\'work_mem\', \'64MB\', false)',
+        'SELECT "set_config"(\'work_mem\', \'64MB\', false)',
+        "SELECT pg_catalog . set_config /* c */ ('work_mem', '64MB', false)",
+        "/* comment */ INSERT INTO admin.admin_roles (name) VALUES ('x')",
+        "-- comment\nDELETE FROM admin.admin_roles WHERE id = 1",
+        "/* outer /* nested */ comment */ UPDATE admin.admin_roles SET name = 'x'",
+      ]) {
+        expect(validateSql(sql, false, "postgres").ok, sql).toBe(false);
+      }
+    });
+
     it("rejects unparseable PG syntax with exact Chinese message and does NOT fall back to MySQL", () => {
       expect(validateSql("FROBNICATE TABLE admin.admin_roles", false, "postgres")).toEqual({
         ok: false,
         reason: "看不懂这种写法，未执行",
       });
-      expect(
-        validateSql("SELECT JSON_TABLE(@x, '$[*]' COLUMNS(v INT PATH '$')) AS j", false, "postgres"),
-      ).toEqual({
+      expect(validateSql("SELECT 'unterminated", false, "postgres")).toEqual({
         ok: false,
         reason: "看不懂这种写法，未执行",
       });
@@ -256,24 +320,145 @@ describe("validateSql", () => {
       });
     });
 
-    it("keeps mysql and clickhouse behavior unchanged (still MySQL dialect and old messages)", () => {
-      for (const dbType of ["mysql", "clickhouse"] as const) {
-        expect(validateSql("SELECT now()::date AS d", false, dbType)).toEqual({
-          ok: false,
-          reason: "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed.",
-        });
-        expect(validateSql("SELECT now() AT TIME ZONE 'UTC' AS d", false, dbType)).toEqual({
-          ok: false,
-          reason: "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed.",
-        });
-        expect(
-          validateSql("SELECT count(*) FILTER (WHERE id > 1) AS n FROM admin.admin_roles", false, dbType),
-        ).toEqual({
-          ok: false,
-          reason: "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed.",
-        });
-        expect(validateSql("EXPLAIN SELECT * FROM users", false, dbType)).toEqual({ ok: true });
-        expect(validateSql("SHOW TABLES", false, dbType)).toEqual({ ok: true });
+    it("keeps clickhouse behavior unchanged (still MySQL dialect and old messages)", () => {
+      expect(validateSql("SELECT now()::date AS d", false, "clickhouse")).toEqual({
+        ok: false,
+        reason: "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed.",
+      });
+      expect(validateSql("SELECT now() AT TIME ZONE 'UTC' AS d", false, "clickhouse")).toEqual({
+        ok: false,
+        reason: "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed.",
+      });
+      expect(
+        validateSql("SELECT count(*) FILTER (WHERE id > 1) AS n FROM admin.admin_roles", false, "clickhouse"),
+      ).toEqual({
+        ok: false,
+        reason: "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed.",
+      });
+      expect(validateSql("EXPLAIN SELECT * FROM users", false, "clickhouse")).toEqual({ ok: true });
+      expect(validateSql("SHOW TABLES", false, "clickhouse")).toEqual({ ok: true });
+    });
+  });
+
+  describe("mysql read-only dialect", () => {
+    it("allows SELECT, WITH, VALUES, TABLE, SHOW family, DESC/DESCRIBE, window/JSON/hints, and config views", () => {
+      for (const sql of [
+        "SELECT * FROM users",
+        "WITH c AS (SELECT id FROM users) SELECT count(*) FROM c",
+        "VALUES ROW(1, 'a'), ROW(2, 'b')",
+        "TABLE users",
+        "SHOW TABLES",
+        "SHOW PROCESSLIST",
+        "SHOW FULL PROCESSLIST",
+        "SHOW VARIABLES",
+        "SHOW GLOBAL VARIABLES",
+        "SHOW GLOBAL VARIABLES LIKE 'max_connections'",
+        "SHOW GLOBAL VARIABLES WHERE Variable_name = 'max_connections'",
+        "SHOW SESSION VARIABLES",
+        "SHOW SESSION VARIABLES LIKE 'sql_mode'",
+        "SHOW SESSION VARIABLES WHERE Variable_name = 'sql_mode'",
+        "SHOW STATUS",
+        "SHOW GLOBAL STATUS",
+        "SHOW INDEX FROM users",
+        "SHOW CREATE TABLE users",
+        "SHOW ENGINE INNODB STATUS",
+        "SHOW TABLE STATUS",
+        "SHOW GRANTS",
+        "SHOW BINLOG EVENTS",
+        "SHOW BINARY LOGS",
+        "SHOW BINARY LOG STATUS",
+        "SHOW MASTER STATUS",
+        "SHOW REPLICA STATUS",
+        "SHOW SLAVE STATUS",
+        "DESC users",
+        "DESCRIBE users",
+        "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM users",
+        "SELECT JSON_EXTRACT(meta, '$.role'), meta->>'$.role' FROM users",
+        "SELECT * FROM JSON_TABLE('[{\"a\":1}]', '$[*]' COLUMNS(a INT PATH '$.a')) AS jt",
+        "SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM users",
+        "SELECT @@max_connections, @@global.max_connections, @@session.sql_mode",
+        "SELECT * FROM performance_schema.global_variables WHERE VARIABLE_NAME = 'max_connections'",
+        "SELECT * FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test'",
+        "SELECT * FROM sys.version",
+        "/* comment */ SELECT '; not multi' AS s",
+        "# hash comment\nSELECT '/*! not executable comment */' AS s",
+      ]) {
+        expect(validateSql(sql, false, "mysql"), sql).toEqual({ ok: true });
+      }
+    });
+
+    it("allows MySQL EXPLAIN plain (incl. DML), EXPLAIN ANALYZE (query only), FORMAT=JSON/TREE, FOR CONNECTION, and rejects invalid forms", () => {
+      for (const sql of [
+        "EXPLAIN SELECT * FROM users",
+        "EXPLAIN INSERT INTO users (name) VALUES ('a')",
+        "EXPLAIN UPDATE users SET name = 'b' WHERE id = 1",
+        "EXPLAIN DELETE FROM users WHERE id = 1",
+        "EXPLAIN FORMAT=JSON SELECT * FROM users",
+        "EXPLAIN FORMAT = TREE SELECT * FROM users",
+        "EXPLAIN FORMAT=TRADITIONAL SELECT * FROM users",
+        "EXPLAIN ANALYZE SELECT * FROM users",
+        "EXPLAIN ANALYZE FORMAT=TREE SELECT * FROM users",
+        "EXPLAIN ANALYZE WITH c AS (SELECT 1) SELECT * FROM c",
+        "EXPLAIN FOR CONNECTION 42",
+        "EXPLAIN FORMAT=JSON FOR CONNECTION 42",
+      ]) {
+        expect(validateSql(sql, false, "mysql"), sql).toEqual({ ok: true });
+      }
+
+      for (const sql of [
+        "EXPLAIN ANALYZE INSERT INTO users (name) VALUES ('a')",
+        "EXPLAIN ANALYZE UPDATE users SET name = 'b' WHERE id = 1",
+        "EXPLAIN ANALYZE DELETE FROM users WHERE id = 1",
+        "EXPLAIN ANALYZE CREATE TABLE t_copy AS SELECT 1",
+        "EXPLAIN CREATE TABLE t_copy AS SELECT 1",
+        "EXPLAIN DROP TABLE users",
+        "EXPLAIN EXPLAIN SELECT 1",
+        "EXPLAIN FORMAT=JSON EXPLAIN SELECT 1",
+        "EXPLAIN ANALYZE EXPLAIN SELECT 1",
+        "EXPLAIN FORMAT=CSV SELECT 1",
+        "EXPLAIN FORMAT SELECT 1",
+        "EXPLAIN FOR CONNECTION abc",
+        "EXPLAIN FOR CONNECTION 42 extra",
+        "EXPLAIN",
+        "EXPLAIN ;",
+        "DESCRIBE ANALYZE INSERT INTO users (name) VALUES ('a')",
+        "DESC EXPLAIN SELECT 1",
+      ]) {
+        expect(validateSql(sql, false, "mysql").ok, sql).toBe(false);
+      }
+    });
+
+    it("blocks MySQL writes, DDL, SET/GLOBAL/PERSIST, KILL, FLUSH, OUTFILE/DUMPFILE, executable comments /*! */, and multi-statement", () => {
+      for (const sql of [
+        "INSERT INTO users (name) VALUES ('x')",
+        "UPDATE users SET name = 'x' WHERE id = 1",
+        "DELETE FROM users WHERE id = 1",
+        "CREATE TABLE t2 (id INT)",
+        "DROP TABLE users",
+        "TRUNCATE TABLE users",
+        "ALTER TABLE users ADD COLUMN x INT",
+        "SET max_execution_time = 1000",
+        "SET GLOBAL max_connections = 200",
+        "SET PERSIST max_connections = 200",
+        "SET PERSIST_ONLY max_connections = 200",
+        "KILL 42",
+        "KILL QUERY 42",
+        "FLUSH TABLES",
+        "FLUSH PRIVILEGES",
+        "SELECT * FROM users INTO OUTFILE '/tmp/pwn'",
+        "SELECT * FROM users INTO /* c */ DUMPFILE '/tmp/pwn'",
+        "SELECT load_file('/etc/passwd')",
+        "/*! INSERT INTO users (name) VALUES ('x') */",
+        "/*!50000 UPDATE users SET name = 'x' */",
+        "SELECT 1 /*!50000 ; DROP TABLE users */",
+        "/* comment */ INSERT INTO users (name) VALUES ('x')",
+        "-- comment\nDELETE FROM users WHERE id = 1",
+        "# comment\nUPDATE users SET name = 'x'",
+        "SELECT 1; DROP TABLE users",
+        "SELECT 1; /* c */ SELECT 2",
+        "SELECT 'unterminated",
+      ]) {
+        expect(validateSql(sql, false, "mysql").ok, sql).toBe(false);
       }
     });
   });

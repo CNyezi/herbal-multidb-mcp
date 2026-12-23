@@ -17,11 +17,651 @@ const MULTI_STATEMENT_RE = /;\s*\S/;
 const FILE_IO_RE = /\b(INTO\s+(OUT|DUMP)FILE|LOAD_FILE|LOAD\s+DATA)\b/i;
 
 const DANGEROUS_TYPES = new Set(["drop", "truncate"]);
-const PG_EXPLAIN_PREFIX_RE = /^\s*EXPLAIN\s+/i;
+
+const PG_SYNTAX_ERR = "看不懂这种写法，未执行";
+const MYSQL_SYNTAX_ERR = "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed.";
+
+const QUERY_STARTERS = new Set(["SELECT", "WITH", "VALUES", "TABLE"]);
+const PG_PLAIN_EXPLAIN_STARTERS = new Set(["SELECT", "WITH", "VALUES", "TABLE", "INSERT", "UPDATE", "DELETE"]);
+const MYSQL_PLAIN_EXPLAIN_STARTERS = new Set([
+  "SELECT",
+  "WITH",
+  "VALUES",
+  "TABLE",
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "REPLACE",
+]);
+
+const PG_EXPLAIN_BOOL_OPTIONS = new Set([
+  "ANALYZE",
+  "ANALYSE",
+  "VERBOSE",
+  "COSTS",
+  "SETTINGS",
+  "GENERIC_PLAN",
+  "BUFFERS",
+  "WAL",
+  "TIMING",
+  "SUMMARY",
+  "MEMORY",
+]);
+const PG_EXPLAIN_FORMATS = new Set(["TEXT", "XML", "JSON", "YAML"]);
+const PG_EXPLAIN_SERIALIZE = new Set(["NONE", "TEXT", "BINARY"]);
+const MYSQL_EXPLAIN_FORMATS = new Set(["TRADITIONAL", "JSON", "TREE"]);
+
+const BLOCKED_STATEMENT_KEYWORDS = new Set([
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "REPLACE",
+  "MERGE",
+  "DROP",
+  "TRUNCATE",
+  "ALTER",
+  "CREATE",
+  "RENAME",
+  "SET",
+  "RESET",
+  "GRANT",
+  "REVOKE",
+  "CALL",
+  "DO",
+  "COPY",
+  "VACUUM",
+  "ANALYZE",
+  "CLUSTER",
+  "REINDEX",
+  "REFRESH",
+  "LOCK",
+  "UNLOCK",
+  "KILL",
+  "FLUSH",
+  "PURGE",
+  "LOAD",
+  "IMPORT",
+  "PREPARE",
+  "EXECUTE",
+  "DEALLOCATE",
+  "BEGIN",
+  "START",
+  "COMMIT",
+  "ROLLBACK",
+  "SAVEPOINT",
+  "RELEASE",
+  "USE",
+  "XA",
+  "SHUTDOWN",
+  "RESTART",
+  "INSTALL",
+  "UNINSTALL",
+  "OPTIMIZE",
+  "REPAIR",
+  "CLONE",
+  "CHECKSUM",
+  "BINLOG",
+  "HANDLER",
+  "LISTEN",
+  "UNLISTEN",
+  "NOTIFY",
+  "DISCARD",
+  "CHECKPOINT",
+]);
 
 type ValidationResult = { ok: true } | { ok: false; reason: string };
 
+type Token = {
+  kind: "word" | "quoted_ident" | "string" | "number" | "punct";
+  value: string;
+};
+
+type ScanResult =
+  | { ok: true; tokens: Token[]; nonLiteralText: string }
+  | { ok: false; reason: string };
+
+function isIdentStart(ch: string): boolean {
+  return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_";
+}
+
+function isIdentPart(ch: string): boolean {
+  return isIdentStart(ch) || (ch >= "0" && ch <= "9") || ch === "$";
+}
+
+function isDigit(ch: string): boolean {
+  return ch >= "0" && ch <= "9";
+}
+
+function matchPgDollarTag(sql: string, pos: number): string | null {
+  if (sql[pos] !== "$") return null;
+  let j = pos + 1;
+  if (j < sql.length && sql[j] === "$") {
+    return "$$";
+  }
+  if (j < sql.length && isIdentStart(sql[j])) {
+    j += 1;
+    while (j < sql.length && (isIdentStart(sql[j]) || isDigit(sql[j]))) {
+      j += 1;
+    }
+    if (j < sql.length && sql[j] === "$") {
+      return sql.slice(pos, j + 1);
+    }
+  }
+  return null;
+}
+
+function scanSql(sql: string, dialect: "postgres" | "mysql"): ScanResult {
+  const syntaxErr = dialect === "postgres" ? PG_SYNTAX_ERR : MYSQL_SYNTAX_ERR;
+  const tokens: Token[] = [];
+  const nonLiteralParts: string[] = [];
+  let seenSemicolon = false;
+  let i = 0;
+  const len = sql.length;
+
+  while (i < len) {
+    const ch = sql[i];
+
+    // Whitespace
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f") {
+      nonLiteralParts.push(" ");
+      i += 1;
+      continue;
+    }
+
+    // Line comment: --
+    if (ch === "-" && sql[i + 1] === "-") {
+      nonLiteralParts.push(" ");
+      i += 2;
+      while (i < len && sql[i] !== "\n") i += 1;
+      continue;
+    }
+
+    // MySQL # line comment
+    if (dialect === "mysql" && ch === "#") {
+      nonLiteralParts.push(" ");
+      i += 1;
+      while (i < len && sql[i] !== "\n") i += 1;
+      continue;
+    }
+
+    // Block comment: /* ... */
+    if (ch === "/" && sql[i + 1] === "*") {
+      // Block MySQL executable/versioned comments (/*! ... */) while allowing optimizer hints (/*+ ... */)
+      if (dialect === "mysql" && sql[i + 2] === "!") {
+        return {
+          ok: false,
+          reason: "Executable comments (/*! ... */) are not allowed in read-only mode.",
+        };
+      }
+      nonLiteralParts.push(" ");
+      i += 2;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        if (dialect === "postgres" && sql[i] === "/" && sql[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (sql[i] === "*" && sql[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      if (depth !== 0) {
+        return { ok: false, reason: syntaxErr };
+      }
+      continue;
+    }
+
+    // Any non-whitespace/non-comment token after ';' means multi-statement SQL
+    if (seenSemicolon) {
+      return { ok: false, reason: "Multi-statement SQL is not allowed" };
+    }
+
+    // Semicolon
+    if (ch === ";") {
+      seenSemicolon = true;
+      i += 1;
+      continue;
+    }
+
+    // PostgreSQL dollar-quoted string: $$...$$ or $tag$...$tag$
+    if (dialect === "postgres" && ch === "$") {
+      const tag = matchPgDollarTag(sql, i);
+      if (tag) {
+        const end = sql.indexOf(tag, i + tag.length);
+        if (end === -1) {
+          return { ok: false, reason: syntaxErr };
+        }
+        tokens.push({ kind: "string", value: "" });
+        nonLiteralParts.push("''");
+        i = end + tag.length;
+        continue;
+      }
+    }
+
+    // PostgreSQL escape string literal: E'...' or e'...'
+    if (dialect === "postgres" && (ch === "E" || ch === "e") && sql[i + 1] === "'") {
+      i += 2;
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) return { ok: false, reason: syntaxErr };
+      tokens.push({ kind: "string", value: "" });
+      nonLiteralParts.push("''");
+      continue;
+    }
+
+    // Single-quoted string literal
+    if (ch === "'") {
+      i += 1;
+      let closed = false;
+      while (i < len) {
+        if (dialect === "mysql" && sql[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) return { ok: false, reason: syntaxErr };
+      tokens.push({ kind: "string", value: "" });
+      nonLiteralParts.push("''");
+      continue;
+    }
+
+    // Double-quoted identifier (PG) or string/identifier (MySQL)
+    if (ch === '"') {
+      i += 1;
+      let closed = false;
+      let val = "";
+      while (i < len) {
+        if (dialect === "mysql" && sql[i] === "\\") {
+          if (i + 1 < len) val += sql[i + 1];
+          i += 2;
+          continue;
+        }
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') {
+            val += '"';
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        val += sql[i];
+        i += 1;
+      }
+      if (!closed) return { ok: false, reason: syntaxErr };
+      if (dialect === "postgres") {
+        tokens.push({ kind: "quoted_ident", value: val });
+        nonLiteralParts.push(`"${val}"`);
+      } else {
+        tokens.push({ kind: "string", value: "" });
+        nonLiteralParts.push('""');
+      }
+      continue;
+    }
+
+    // MySQL backtick-quoted identifier
+    if (dialect === "mysql" && ch === "`") {
+      i += 1;
+      let closed = false;
+      let val = "";
+      while (i < len) {
+        if (sql[i] === "`") {
+          if (sql[i + 1] === "`") {
+            val += "`";
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        val += sql[i];
+        i += 1;
+      }
+      if (!closed) return { ok: false, reason: syntaxErr };
+      tokens.push({ kind: "quoted_ident", value: val });
+      nonLiteralParts.push(`\`${val}\``);
+      continue;
+    }
+
+    // Unquoted word / identifier
+    if (isIdentStart(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && isIdentPart(sql[i])) i += 1;
+      const word = sql.slice(start, i);
+      tokens.push({ kind: "word", value: word });
+      nonLiteralParts.push(word);
+      continue;
+    }
+
+    // Number
+    if (isDigit(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && isDigit(sql[i])) i += 1;
+      const num = sql.slice(start, i);
+      tokens.push({ kind: "number", value: num });
+      nonLiteralParts.push(num);
+      continue;
+    }
+
+    // Punctuation / operators
+    tokens.push({ kind: "punct", value: ch });
+    nonLiteralParts.push(ch);
+    i += 1;
+  }
+
+  return { ok: true, tokens, nonLiteralText: nonLiteralParts.join("") };
+}
+
+function parsePgExplainBool(tok: Token): boolean | null {
+  if (tok.kind === "word") {
+    const up = tok.value.toUpperCase();
+    if (up === "TRUE" || up === "ON") return true;
+    if (up === "FALSE" || up === "OFF") return false;
+  } else if (tok.kind === "number") {
+    if (tok.value === "1") return true;
+    if (tok.value === "0") return false;
+  }
+  return null;
+}
+
+function validatePgExplain(tokens: Token[]): ValidationResult {
+  let idx = 1;
+  let isAnalyze = false;
+
+  if (idx < tokens.length && tokens[idx].kind === "punct" && tokens[idx].value === "(") {
+    idx += 1;
+    // Empty option list EXPLAIN () is invalid
+    if (idx >= tokens.length || (tokens[idx].kind === "punct" && tokens[idx].value === ")")) {
+      return { ok: false, reason: PG_SYNTAX_ERR };
+    }
+
+    while (idx < tokens.length) {
+      const optTok = tokens[idx];
+      if (!optTok || optTok.kind !== "word") {
+        return { ok: false, reason: PG_SYNTAX_ERR };
+      }
+      const optName = optTok.value.toUpperCase();
+      idx += 1;
+
+      const isDelimiter = (t: Token | undefined) =>
+        t !== undefined && t.kind === "punct" && (t.value === "," || t.value === ")");
+
+      if (PG_EXPLAIN_BOOL_OPTIONS.has(optName)) {
+        let optVal = true;
+        if (!isDelimiter(tokens[idx])) {
+          const parsed = idx < tokens.length ? parsePgExplainBool(tokens[idx]) : null;
+          if (parsed === null) {
+            return { ok: false, reason: PG_SYNTAX_ERR };
+          }
+          optVal = parsed;
+          idx += 1;
+        }
+        if (optName === "ANALYZE" || optName === "ANALYSE") {
+          isAnalyze = optVal;
+        }
+      } else if (optName === "FORMAT") {
+        const fmtTok = tokens[idx];
+        if (!fmtTok || fmtTok.kind !== "word" || !PG_EXPLAIN_FORMATS.has(fmtTok.value.toUpperCase())) {
+          return { ok: false, reason: PG_SYNTAX_ERR };
+        }
+        idx += 1;
+      } else if (optName === "SERIALIZE") {
+        if (!isDelimiter(tokens[idx])) {
+          const serTok = tokens[idx];
+          if (!serTok || serTok.kind !== "word" || !PG_EXPLAIN_SERIALIZE.has(serTok.value.toUpperCase())) {
+            return { ok: false, reason: PG_SYNTAX_ERR };
+          }
+          idx += 1;
+        }
+      } else {
+        return { ok: false, reason: PG_SYNTAX_ERR };
+      }
+
+      const sep = tokens[idx];
+      if (!sep || sep.kind !== "punct") {
+        return { ok: false, reason: PG_SYNTAX_ERR };
+      }
+      if (sep.value === ",") {
+        idx += 1;
+        // Reject trailing comma before ')'
+        if (idx >= tokens.length || (tokens[idx].kind === "punct" && tokens[idx].value === ")")) {
+          return { ok: false, reason: PG_SYNTAX_ERR };
+        }
+        continue;
+      }
+      if (sep.value === ")") {
+        idx += 1;
+        break;
+      }
+      return { ok: false, reason: PG_SYNTAX_ERR };
+    }
+  } else {
+    // Legacy unparenthesized options: [ANALYZE | ANALYSE] [VERBOSE]
+    if (idx < tokens.length && tokens[idx].kind === "word") {
+      const up = tokens[idx].value.toUpperCase();
+      if (up === "ANALYZE" || up === "ANALYSE") {
+        isAnalyze = true;
+        idx += 1;
+      }
+    }
+    if (idx < tokens.length && tokens[idx].kind === "word" && tokens[idx].value.toUpperCase() === "VERBOSE") {
+      idx += 1;
+    }
+  }
+
+  const stmtTok = tokens[idx];
+  if (!stmtTok || stmtTok.kind !== "word") {
+    return { ok: false, reason: PG_SYNTAX_ERR };
+  }
+  const stmtHead = stmtTok.value.toUpperCase();
+  if (stmtHead === "EXPLAIN" || stmtHead === "ANALYZE" || stmtHead === "ANALYSE") {
+    return { ok: false, reason: PG_SYNTAX_ERR };
+  }
+
+  const allowed = isAnalyze ? QUERY_STARTERS : PG_PLAIN_EXPLAIN_STARTERS;
+  if (allowed.has(stmtHead)) {
+    return { ok: true };
+  }
+  if (BLOCKED_STATEMENT_KEYWORDS.has(stmtHead) || stmtHead === "SHOW") {
+    const label = isAnalyze ? "EXPLAIN ANALYZE" : "EXPLAIN";
+    return {
+      ok: false,
+      reason: `Statement type "${stmtHead.toLowerCase()}" is not allowed after ${label}. Set allowWrite: true in config to enable write operations.`,
+    };
+  }
+  return { ok: false, reason: PG_SYNTAX_ERR };
+}
+
+function validateMysqlExplain(tokens: Token[]): ValidationResult {
+  let idx = 1;
+  let isAnalyze = false;
+
+  if (idx < tokens.length && tokens[idx].kind === "word" && tokens[idx].value.toUpperCase() === "ANALYZE") {
+    isAnalyze = true;
+    idx += 1;
+  } else if (
+    idx < tokens.length &&
+    tokens[idx].kind === "word" &&
+    (tokens[idx].value.toUpperCase() === "EXTENDED" || tokens[idx].value.toUpperCase() === "PARTITIONS")
+  ) {
+    idx += 1;
+  }
+
+  // Optional FORMAT = TRADITIONAL | JSON | TREE
+  if (idx < tokens.length && tokens[idx].kind === "word" && tokens[idx].value.toUpperCase() === "FORMAT") {
+    idx += 1;
+    if (idx >= tokens.length || tokens[idx].kind !== "punct" || tokens[idx].value !== "=") {
+      return { ok: false, reason: MYSQL_SYNTAX_ERR };
+    }
+    idx += 1;
+    const fmtTok = tokens[idx];
+    if (!fmtTok || fmtTok.kind !== "word" || !MYSQL_EXPLAIN_FORMATS.has(fmtTok.value.toUpperCase())) {
+      return { ok: false, reason: MYSQL_SYNTAX_ERR };
+    }
+    idx += 1;
+  }
+
+  // EXPLAIN [FORMAT=...] FOR CONNECTION <id> (not valid with ANALYZE)
+  if (!isAnalyze && idx < tokens.length && tokens[idx].kind === "word" && tokens[idx].value.toUpperCase() === "FOR") {
+    const connTok = tokens[idx + 1];
+    const idTok = tokens[idx + 2];
+    if (
+      connTok?.kind === "word" &&
+      connTok.value.toUpperCase() === "CONNECTION" &&
+      idTok?.kind === "number" &&
+      idx + 3 === tokens.length
+    ) {
+      return { ok: true };
+    }
+    return { ok: false, reason: MYSQL_SYNTAX_ERR };
+  }
+
+  const stmtTok = tokens[idx];
+  if (!stmtTok || stmtTok.kind !== "word") {
+    return { ok: false, reason: MYSQL_SYNTAX_ERR };
+  }
+  const stmtHead = stmtTok.value.toUpperCase();
+  if (stmtHead === "EXPLAIN" || stmtHead === "DESC" || stmtHead === "DESCRIBE") {
+    return { ok: false, reason: MYSQL_SYNTAX_ERR };
+  }
+
+  const allowed = isAnalyze ? QUERY_STARTERS : MYSQL_PLAIN_EXPLAIN_STARTERS;
+  if (allowed.has(stmtHead)) {
+    return { ok: true };
+  }
+  if (BLOCKED_STATEMENT_KEYWORDS.has(stmtHead) || stmtHead === "SHOW") {
+    const label = isAnalyze ? "EXPLAIN ANALYZE" : "EXPLAIN";
+    return {
+      ok: false,
+      reason: `Statement type "${stmtHead.toLowerCase()}" is not allowed after ${label}. Set allowWrite: true in config to enable write operations.`,
+    };
+  }
+  return { ok: false, reason: MYSQL_SYNTAX_ERR };
+}
+
+function validateMysqlDescribe(tokens: Token[]): ValidationResult {
+  const next = tokens[1];
+  if (!next) {
+    return { ok: false, reason: MYSQL_SYNTAX_ERR };
+  }
+  if (next.kind === "word") {
+    const up = next.value.toUpperCase();
+    if (up === "EXPLAIN" || up === "DESC" || up === "DESCRIBE") {
+      return { ok: false, reason: MYSQL_SYNTAX_ERR };
+    }
+    if (up === "ANALYZE" || up === "FORMAT" || up === "EXTENDED" || up === "PARTITIONS" || up === "FOR") {
+      return validateMysqlExplain(tokens);
+    }
+    if (BLOCKED_STATEMENT_KEYWORDS.has(up) && !MYSQL_PLAIN_EXPLAIN_STARTERS.has(up)) {
+      return {
+        ok: false,
+        reason: `Statement type "${up.toLowerCase()}" is not allowed after DESCRIBE. Set allowWrite: true in config to enable write operations.`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+function validateReadOnlyByDialect(sql: string, dialect: "postgres" | "mysql"): ValidationResult {
+  const syntaxErr = dialect === "postgres" ? PG_SYNTAX_ERR : MYSQL_SYNTAX_ERR;
+  const scanned = scanSql(sql, dialect);
+  if (!scanned.ok) {
+    return scanned;
+  }
+
+  if (FILE_IO_RE.test(scanned.nonLiteralText)) {
+    return {
+      ok: false,
+      reason: "File I/O (INTO OUTFILE/DUMPFILE, LOAD_FILE, LOAD DATA) is not allowed",
+    };
+  }
+
+  const { tokens } = scanned;
+  if (tokens.length === 0) {
+    return { ok: false, reason: syntaxErr };
+  }
+
+  // Block PostgreSQL set_config() calls (including schema-qualified / quoted forms)
+  // because set_config(..., is_local=false) mutates session GUCs even inside BEGIN READ ONLY.
+  if (dialect === "postgres") {
+    for (let i = 0; i < tokens.length - 1; i++) {
+      const tok = tokens[i];
+      const next = tokens[i + 1];
+      if (
+        (tok.kind === "word" || tok.kind === "quoted_ident") &&
+        tok.value.toLowerCase() === "set_config" &&
+        next.kind === "punct" &&
+        next.value === "("
+      ) {
+        return {
+          ok: false,
+          reason: "set_config() is not allowed in read-only mode.",
+        };
+      }
+    }
+  }
+
+  const first = tokens[0];
+  if (first.kind !== "word") {
+    return { ok: false, reason: syntaxErr };
+  }
+  const head = first.value.toUpperCase();
+
+  if (QUERY_STARTERS.has(head) || head === "SHOW") {
+    return { ok: true };
+  }
+  if (head === "EXPLAIN") {
+    return dialect === "postgres" ? validatePgExplain(tokens) : validateMysqlExplain(tokens);
+  }
+  if (dialect === "mysql" && (head === "DESC" || head === "DESCRIBE")) {
+    return validateMysqlDescribe(tokens);
+  }
+  if (BLOCKED_STATEMENT_KEYWORDS.has(head)) {
+    return {
+      ok: false,
+      reason: `Statement type "${head.toLowerCase()}" is not allowed. Only SELECT, SHOW, DESCRIBE, EXPLAIN are permitted. Set allowWrite: true in config to enable write operations.`,
+    };
+  }
+  return { ok: false, reason: syntaxErr };
+}
+
 export function validateSql(sql: string, allowWrite = false, dbType?: DbType): ValidationResult {
+  // Dialect-aware read-only validation for PostgreSQL and MySQL (backed by DB-level READ ONLY tx)
+  if (!allowWrite && (dbType === "postgres" || dbType === "mysql")) {
+    return validateReadOnlyByDialect(sql, dbType);
+  }
+
   // Always block multi-statement (injection risk)
   if (MULTI_STATEMENT_RE.test(sql)) {
     return { ok: false, reason: "Multi-statement SQL is not allowed" };
@@ -50,34 +690,11 @@ export function validateSql(sql: string, allowWrite = false, dbType?: DbType): V
     return { ok: true };
   }
 
-  // Default: read-only
-  const isPostgres = dbType === "postgres";
-  // node-sql-parser's PostgreSQL grammar cannot parse EXPLAIN; strip one leading
-  // EXPLAIN keyword only for validation while keeping the original SQL for execution.
-  const hasPgExplainPrefix = isPostgres && PG_EXPLAIN_PREFIX_RE.test(sql);
-  const sqlToParse = hasPgExplainPrefix ? sql.replace(PG_EXPLAIN_PREFIX_RE, "") : sql;
+  // ClickHouse and unspecified dbType: keep existing MySQL-dialect AST validation unchanged
   const parser = new Parser();
   try {
-    const ast = parser.astify(sqlToParse, { database: isPostgres ? "PostgreSQL" : "MySQL" });
+    const ast = parser.astify(sql, { database: "MySQL" });
     const statements = Array.isArray(ast) ? ast : [ast];
-
-    if (hasPgExplainPrefix) {
-      if (statements.length > 1) {
-        return { ok: false, reason: "Multi-statement SQL is not allowed" };
-      }
-      if (statements.length === 0 || !statements[0]?.type) {
-        return { ok: false, reason: "看不懂这种写法，未执行" };
-      }
-      const stmtType = statements[0].type;
-      if (stmtType.toLowerCase() !== "select") {
-        return {
-          ok: false,
-          reason: `Statement type "${stmtType}" is not allowed after EXPLAIN. Only EXPLAIN SELECT is permitted. Set allowWrite: true in config to enable write operations.`,
-        };
-      }
-      return { ok: true };
-    }
-
     for (const stmt of statements) {
       if (!ALLOWED_TYPES.has(stmt.type?.toLowerCase())) {
         return {
@@ -88,10 +705,6 @@ export function validateSql(sql: string, allowWrite = false, dbType?: DbType): V
     }
     return { ok: true };
   } catch {
-    // Fail-closed: cannot verify the statement type, so reject it without falling back to another dialect.
-    if (isPostgres) {
-      return { ok: false, reason: "看不懂这种写法，未执行" };
-    }
-    return { ok: false, reason: "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed." };
+    return { ok: false, reason: MYSQL_SYNTAX_ERR };
   }
 }
