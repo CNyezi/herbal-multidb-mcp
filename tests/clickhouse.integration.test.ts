@@ -140,6 +140,8 @@ describe.skipIf(!shouldRun)("clickhouse real isolated DB read-only guard", () =>
 
     for (const sql of [
       "INSERT INTO ro_events VALUES (3, 'bad', [])",
+      "WITH c AS (SELECT 3 AS id, 'cte-bad' AS name, [] AS tags) INSERT INTO ro_events SELECT * FROM c",
+      "INSERT INTO ro_events WITH 'bad' AS n SELECT 3, n, []",
       "CREATE TABLE bad_t (id UInt32) ENGINE = Memory",
       "DROP TABLE ro_events",
       "ALTER TABLE ro_events DELETE WHERE id = 1",

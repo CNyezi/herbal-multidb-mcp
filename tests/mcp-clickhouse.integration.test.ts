@@ -229,6 +229,21 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated ClickHou
     expect(procList.isError, procList.text).toBe(false);
     expect(Array.isArray(JSON.parse(procList.text).rows)).toBe(true);
 
+    // Bare SHOW SETTINGS & SHOW CHANGED SETTINGS (mixed case, newlines, comments, trailing ';')
+    for (const sql of [
+      "SHOW SETTINGS",
+      "  show\n\tSETTINGS ; ",
+      "SHOW CHANGED SETTINGS",
+      "/* c */ show\nchanged\tsettings; -- tail",
+    ]) {
+      const res = await callQuery("ro-ch", sql);
+      expect(res.isError, `${sql}: ${res.text}`).toBe(false);
+      const rows = JSON.parse(res.text).rows as Array<{ name: string; value: string }>;
+      expect(rows.length, sql).toBeGreaterThan(0);
+      const roRow = rows.find((r) => r.name === "readonly");
+      expect(roRow?.value, sql).toBe("1");
+    }
+
     for (const sql of [
       "SHOW TABLES",
       "SHOW DATABASES",
@@ -289,6 +304,8 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated ClickHou
     // Tool-blocked statements
     for (const sql of [
       "INSERT INTO events VALUES (4, 'bad', [])",
+      "INSERT INTO events WITH 'bad' AS n SELECT 4, n, []",
+      "WITH 'bad' AS n SELECT 4, n INTO OUTFILE '/tmp/herbal_ch_with_out'",
       "ALTER TABLE events UPDATE name = 'bad' WHERE id = 1",
       "ALTER TABLE events DELETE WHERE id = 1",
       "DELETE FROM events WHERE id = 1",
@@ -312,8 +329,9 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated ClickHou
       expect(res.text, sql).toMatch(/^BLOCKED:/);
     }
 
-    // DB-blocked by readonly=1: inline SETTINGS cannot weaken readonly or modify settings
+    // DB-blocked by readonly=1: WITH containing actual INSERT, and inline SETTINGS bypasses
     for (const sql of [
+      "WITH c AS (SELECT 4 AS id, 'cte-bad' AS name, [] AS tags) INSERT INTO events SELECT * FROM c",
       "SELECT 1 SETTINGS readonly = 0",
       "SELECT 1 SETTINGS max_threads = 1",
       "WITH (SELECT 1) AS x SELECT x SETTINGS readonly = 0",

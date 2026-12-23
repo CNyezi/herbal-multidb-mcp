@@ -113,6 +113,32 @@ describe("clickhouse read-only guard", () => {
     });
   });
 
+  it("adapts bare SHOW [CHANGED] SETTINGS in read-only mode without altering LIKE, profiles, quotes, multi-statement, or allowWrite", async () => {
+    await queryClickHouse("test:ch-show", baseConfig, "SHOW SETTINGS");
+    await queryClickHouse("test:ch-show", baseConfig, "  show\n\tSETTINGS ; ");
+    await queryClickHouse("test:ch-show", baseConfig, "/* c */ SHOW\nCHANGED\tSETTINGS; -- end");
+    await queryClickHouse("test:ch-show", baseConfig, "SHOW SETTINGS LIKE 'readonly'");
+    await queryClickHouse("test:ch-show", baseConfig, "SHOW SETTINGS ILIKE '%read%'");
+    await queryClickHouse("test:ch-show", baseConfig, "SHOW SETTINGS PROFILES");
+    await queryClickHouse("test:ch-show", baseConfig, "SHOW SETTINGS; SELECT 1");
+    await queryClickHouse("test:ch-show-rw", { ...baseConfig, allowWrite: true }, "SHOW SETTINGS");
+
+    expect(queryCalls.map((c) => c.query)).toEqual([
+      "SHOW SETTINGS LIKE '%'",
+      "SHOW SETTINGS LIKE '%'",
+      "SHOW CHANGED SETTINGS LIKE '%'",
+      "SHOW SETTINGS LIKE 'readonly'",
+      "SHOW SETTINGS ILIKE '%read%'",
+      "SHOW SETTINGS PROFILES",
+      "SHOW SETTINGS; SELECT 1",
+      "SHOW SETTINGS",
+    ]);
+    for (let i = 0; i < 7; i++) {
+      expect(queryCalls[i].clickhouse_settings).toEqual({ readonly: "1" });
+    }
+    expect(queryCalls[7].clickhouse_settings).toBeUndefined();
+  });
+
   it("keeps allowWrite behavior unchanged without readonly setting", async () => {
     await queryClickHouse(
       "test:ch-rw",

@@ -33,15 +33,78 @@ function getClient(key: string, config: ConnectionConfig): ClickHouseClient {
 
 const EXPLAIN_AST_RE = /^\s*(?:\/\*[\s\S]*?\*\/\s*|--[^\n]*\n\s*)*EXPLAIN\s+AST\b/i;
 
+// ClickHouse requires LIKE/ILIKE after SHOW [CHANGED] SETTINGS; adapt bare read-only
+// commands to an equivalent full LIKE '%' match without touching other queries.
+function normalizeBareShowSettings(sql: string): string {
+  const words: string[] = [];
+  let seenSemi = false;
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f") {
+      i += 1;
+      continue;
+    }
+    if (ch === "-" && sql[i + 1] === "-") {
+      i += 2;
+      while (i < sql.length && sql[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      if (end === -1) return sql;
+      i = end + 2;
+      continue;
+    }
+    if (seenSemi) return sql;
+    if (ch === ";") {
+      seenSemi = true;
+      i += 1;
+      continue;
+    }
+    if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_") {
+      const start = i;
+      i += 1;
+      while (
+        i < sql.length &&
+        ((sql[i] >= "a" && sql[i] <= "z") ||
+          (sql[i] >= "A" && sql[i] <= "Z") ||
+          (sql[i] >= "0" && sql[i] <= "9") ||
+          sql[i] === "_")
+      ) {
+        i += 1;
+      }
+      words.push(sql.slice(start, i).toUpperCase());
+      if (words.length > 3) return sql;
+      continue;
+    }
+    return sql;
+  }
+
+  if (words.length === 2 && words[0] === "SHOW" && words[1] === "SETTINGS") {
+    return "SHOW SETTINGS LIKE '%'";
+  }
+  if (
+    words.length === 3 &&
+    words[0] === "SHOW" &&
+    words[1] === "CHANGED" &&
+    words[2] === "SETTINGS"
+  ) {
+    return "SHOW CHANGED SETTINGS LIKE '%'";
+  }
+  return sql;
+}
+
 export async function queryClickHouse(key: string, config: ConnectionConfig, sql: string): Promise<QueryResult> {
   const client = getClient(key, config);
   const readOnlySettings = config.allowWrite ? undefined : { readonly: "1" };
+  const effectiveSql = config.allowWrite ? sql : normalizeBareShowSettings(sql);
 
   // ClickHouse attaches @clickhouse/client's appended FORMAT clause to the inner SELECT
   // of EXPLAIN AST, returning plain text instead of JSONEachRow.
-  if (EXPLAIN_AST_RE.test(sql)) {
+  if (EXPLAIN_AST_RE.test(effectiveSql)) {
     const resultSet = await client.query({
-      query: sql,
+      query: effectiveSql,
       format: "TabSeparatedRaw",
       ...(readOnlySettings ? { clickhouse_settings: readOnlySettings } : {}),
     });
@@ -58,7 +121,7 @@ export async function queryClickHouse(key: string, config: ConnectionConfig, sql
   }
 
   const resultSet = await client.query({
-    query: sql,
+    query: effectiveSql,
     format: "JSONEachRow",
     ...(readOnlySettings ? { clickhouse_settings: readOnlySettings } : {}),
   });
