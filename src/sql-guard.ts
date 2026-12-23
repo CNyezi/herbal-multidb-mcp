@@ -50,6 +50,8 @@ const PG_EXPLAIN_BOOL_OPTIONS = new Set([
 const PG_EXPLAIN_FORMATS = new Set(["TEXT", "XML", "JSON", "YAML"]);
 const PG_EXPLAIN_SERIALIZE = new Set(["NONE", "TEXT", "BINARY"]);
 const MYSQL_EXPLAIN_FORMATS = new Set(["TRADITIONAL", "JSON", "TREE"]);
+const CH_EXPLAIN_KINDS = new Set(["AST", "SYNTAX", "PLAN", "PIPELINE", "ESTIMATE"]);
+const CH_EXPLAIN_STARTERS = new Set(["SELECT", "WITH"]);
 
 const BLOCKED_STATEMENT_KEYWORDS = new Set([
   "INSERT",
@@ -107,6 +109,14 @@ const BLOCKED_STATEMENT_KEYWORDS = new Set([
   "NOTIFY",
   "DISCARD",
   "CHECKPOINT",
+  "SYSTEM",
+  "ATTACH",
+  "DETACH",
+  "EXCHANGE",
+  "MOVE",
+  "BACKUP",
+  "RESTORE",
+  "UNDROP",
 ]);
 
 type ValidationResult = { ok: true } | { ok: false; reason: string };
@@ -150,7 +160,7 @@ function matchPgDollarTag(sql: string, pos: number): string | null {
   return null;
 }
 
-function scanSql(sql: string, dialect: "postgres" | "mysql"): ScanResult {
+function scanSql(sql: string, dialect: "postgres" | "mysql" | "clickhouse"): ScanResult {
   const syntaxErr = dialect === "postgres" ? PG_SYNTAX_ERR : MYSQL_SYNTAX_ERR;
   const tokens: Token[] = [];
   const nonLiteralParts: string[] = [];
@@ -271,7 +281,7 @@ function scanSql(sql: string, dialect: "postgres" | "mysql"): ScanResult {
       i += 1;
       let closed = false;
       while (i < len) {
-        if (dialect === "mysql" && sql[i] === "\\") {
+        if ((dialect === "mysql" || dialect === "clickhouse") && sql[i] === "\\") {
           i += 2;
           continue;
         }
@@ -292,7 +302,7 @@ function scanSql(sql: string, dialect: "postgres" | "mysql"): ScanResult {
       continue;
     }
 
-    // Double-quoted identifier (PG) or string/identifier (MySQL)
+    // Double-quoted identifier (PG/ClickHouse) or string/identifier (MySQL)
     if (ch === '"') {
       i += 1;
       let closed = false;
@@ -317,7 +327,7 @@ function scanSql(sql: string, dialect: "postgres" | "mysql"): ScanResult {
         i += 1;
       }
       if (!closed) return { ok: false, reason: syntaxErr };
-      if (dialect === "postgres") {
+      if (dialect === "postgres" || dialect === "clickhouse") {
         tokens.push({ kind: "quoted_ident", value: val });
         nonLiteralParts.push(`"${val}"`);
       } else {
@@ -327,8 +337,8 @@ function scanSql(sql: string, dialect: "postgres" | "mysql"): ScanResult {
       continue;
     }
 
-    // MySQL backtick-quoted identifier
-    if (dialect === "mysql" && ch === "`") {
+    // MySQL / ClickHouse backtick-quoted identifier
+    if ((dialect === "mysql" || dialect === "clickhouse") && ch === "`") {
       i += 1;
       let closed = false;
       let val = "";
@@ -593,7 +603,84 @@ function validateMysqlDescribe(tokens: Token[]): ValidationResult {
   return { ok: true };
 }
 
-function validateReadOnlyByDialect(sql: string, dialect: "postgres" | "mysql"): ValidationResult {
+function validateClickHouseExplain(tokens: Token[]): ValidationResult {
+  let idx = 1;
+  const next = tokens[idx];
+  if (!next || next.kind !== "word") {
+    return { ok: false, reason: MYSQL_SYNTAX_ERR };
+  }
+  const up = next.value.toUpperCase();
+
+  // EXPLAIN CURRENT TRANSACTION (standalone read-only inspection)
+  if (
+    up === "CURRENT" &&
+    tokens[idx + 1]?.kind === "word" &&
+    tokens[idx + 1].value.toUpperCase() === "TRANSACTION" &&
+    idx + 2 === tokens.length
+  ) {
+    return { ok: true };
+  }
+
+  // Optional ClickHouse EXPLAIN type: AST | SYNTAX | PLAN | PIPELINE | ESTIMATE | QUERY TREE
+  if (CH_EXPLAIN_KINDS.has(up)) {
+    idx += 1;
+  } else if (
+    up === "QUERY" &&
+    tokens[idx + 1]?.kind === "word" &&
+    tokens[idx + 1].value.toUpperCase() === "TREE"
+  ) {
+    idx += 2;
+  }
+
+  // Optional comma-separated setting = value list (e.g. header = 1, actions = 1)
+  while (
+    idx + 2 < tokens.length &&
+    tokens[idx].kind === "word" &&
+    tokens[idx + 1].kind === "punct" &&
+    tokens[idx + 1].value === "="
+  ) {
+    const valTok = tokens[idx + 2];
+    if (valTok.kind !== "word" && valTok.kind !== "number" && valTok.kind !== "string") {
+      return { ok: false, reason: MYSQL_SYNTAX_ERR };
+    }
+    idx += 3;
+    if (tokens[idx]?.kind === "punct" && tokens[idx].value === ",") {
+      idx += 1;
+      // Reject trailing comma not followed by another key = value setting
+      if (
+        idx + 2 >= tokens.length ||
+        tokens[idx].kind !== "word" ||
+        tokens[idx + 1].kind !== "punct" ||
+        tokens[idx + 1].value !== "="
+      ) {
+        return { ok: false, reason: MYSQL_SYNTAX_ERR };
+      }
+    } else {
+      break;
+    }
+  }
+
+  const stmtTok = tokens[idx];
+  if (!stmtTok || stmtTok.kind !== "word") {
+    return { ok: false, reason: MYSQL_SYNTAX_ERR };
+  }
+  const stmtHead = stmtTok.value.toUpperCase();
+  if (stmtHead === "EXPLAIN") {
+    return { ok: false, reason: MYSQL_SYNTAX_ERR };
+  }
+  if (CH_EXPLAIN_STARTERS.has(stmtHead)) {
+    return { ok: true };
+  }
+  if (BLOCKED_STATEMENT_KEYWORDS.has(stmtHead) || stmtHead === "SHOW") {
+    return {
+      ok: false,
+      reason: `Statement type "${stmtHead.toLowerCase()}" is not allowed after EXPLAIN. Set allowWrite: true in config to enable write operations.`,
+    };
+  }
+  return { ok: false, reason: MYSQL_SYNTAX_ERR };
+}
+
+function validateReadOnlyByDialect(sql: string, dialect: "postgres" | "mysql" | "clickhouse"): ValidationResult {
   const syntaxErr = dialect === "postgres" ? PG_SYNTAX_ERR : MYSQL_SYNTAX_ERR;
   const scanned = scanSql(sql, dialect);
   if (!scanned.ok) {
@@ -642,10 +729,18 @@ function validateReadOnlyByDialect(sql: string, dialect: "postgres" | "mysql"): 
     return { ok: true };
   }
   if (head === "EXPLAIN") {
-    return dialect === "postgres" ? validatePgExplain(tokens) : validateMysqlExplain(tokens);
+    if (dialect === "postgres") return validatePgExplain(tokens);
+    if (dialect === "mysql") return validateMysqlExplain(tokens);
+    return validateClickHouseExplain(tokens);
   }
   if (dialect === "mysql" && (head === "DESC" || head === "DESCRIBE")) {
     return validateMysqlDescribe(tokens);
+  }
+  if (dialect === "clickhouse" && (head === "DESC" || head === "DESCRIBE" || head === "EXISTS")) {
+    if (tokens.length < 2) {
+      return { ok: false, reason: syntaxErr };
+    }
+    return { ok: true };
   }
   if (BLOCKED_STATEMENT_KEYWORDS.has(head)) {
     return {
@@ -657,8 +752,8 @@ function validateReadOnlyByDialect(sql: string, dialect: "postgres" | "mysql"): 
 }
 
 export function validateSql(sql: string, allowWrite = false, dbType?: DbType): ValidationResult {
-  // Dialect-aware read-only validation for PostgreSQL and MySQL (backed by DB-level READ ONLY tx)
-  if (!allowWrite && (dbType === "postgres" || dbType === "mysql")) {
+  // Dialect-aware read-only validation for PostgreSQL, MySQL, and ClickHouse (backed by DB-level read-only guards)
+  if (!allowWrite && (dbType === "postgres" || dbType === "mysql" || dbType === "clickhouse")) {
     return validateReadOnlyByDialect(sql, dbType);
   }
 

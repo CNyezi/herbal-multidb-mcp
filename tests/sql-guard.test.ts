@@ -320,23 +320,98 @@ describe("validateSql", () => {
       });
     });
 
-    it("keeps clickhouse behavior unchanged (still MySQL dialect and old messages)", () => {
-      expect(validateSql("SELECT now()::date AS d", false, "clickhouse")).toEqual({
-        ok: false,
-        reason: "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed.",
-      });
-      expect(validateSql("SELECT now() AT TIME ZONE 'UTC' AS d", false, "clickhouse")).toEqual({
-        ok: false,
-        reason: "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed.",
-      });
-      expect(
-        validateSql("SELECT count(*) FILTER (WHERE id > 1) AS n FROM admin.admin_roles", false, "clickhouse"),
-      ).toEqual({
-        ok: false,
-        reason: "Could not parse SQL. Only SELECT, SHOW, DESCRIBE, EXPLAIN are allowed.",
-      });
-      expect(validateSql("EXPLAIN SELECT * FROM users", false, "clickhouse")).toEqual({ ok: true });
-      expect(validateSql("SHOW TABLES", false, "clickhouse")).toEqual({ ok: true });
+  });
+
+  describe("clickhouse read-only dialect", () => {
+    it("allows SELECT, WITH, SHOW, DESCRIBE/DESC, EXISTS, system tables, FINAL, PREWHERE, ARRAY JOIN, and config views", () => {
+      for (const sql of [
+        "SELECT 1",
+        "SELECT now()::Date AS d",
+        "SELECT * FROM events FINAL PREWHERE id > 10",
+        "SELECT id, tag FROM events ARRAY JOIN tags AS tag",
+        "SELECT id, tag FROM events LEFT ARRAY JOIN tags AS tag",
+        "WITH c AS (SELECT id FROM events) SELECT count() FROM c",
+        "SHOW TABLES",
+        "SHOW DATABASES",
+        "SHOW CREATE TABLE events",
+        "SHOW PROCESSES",
+        "SHOW SETTINGS",
+        "SHOW SETTINGS LIKE 'readonly'",
+        "DESCRIBE TABLE events",
+        "DESC events",
+        "EXISTS TABLE events",
+        "EXISTS DATABASE default",
+        "SELECT name, value FROM system.settings WHERE name = 'readonly'",
+        "SELECT name, value FROM system.server_settings LIMIT 5",
+        "SELECT database, name FROM system.tables LIMIT 5",
+        "/* leading comment */ SELECT '; not multi' AS s",
+        "-- leading comment\nSELECT 1;",
+      ]) {
+        expect(validateSql(sql, false, "clickhouse"), sql).toEqual({ ok: true });
+      }
+    });
+
+    it("allows all ClickHouse EXPLAIN variants for SELECT/WITH and rejects DML/DDL/nested/malformed EXPLAIN", () => {
+      for (const sql of [
+        "EXPLAIN SELECT * FROM events",
+        "EXPLAIN AST SELECT * FROM events",
+        "EXPLAIN SYNTAX SELECT * FROM events",
+        "EXPLAIN QUERY TREE SELECT * FROM events",
+        "EXPLAIN PLAN SELECT * FROM events",
+        "EXPLAIN PLAN header = 1, actions = 1 SELECT * FROM events",
+        "EXPLAIN PIPELINE graph = 1 SELECT * FROM events",
+        "EXPLAIN ESTIMATE SELECT * FROM events",
+        "EXPLAIN PLAN WITH c AS (SELECT 1) SELECT * FROM c",
+        "EXPLAIN CURRENT TRANSACTION",
+      ]) {
+        expect(validateSql(sql, false, "clickhouse"), sql).toEqual({ ok: true });
+      }
+
+      for (const sql of [
+        "EXPLAIN INSERT INTO events VALUES (1)",
+        "EXPLAIN DROP TABLE events",
+        "EXPLAIN CREATE TABLE t (id UInt32) ENGINE = Memory",
+        "EXPLAIN ALTER TABLE events DELETE WHERE id = 1",
+        "EXPLAIN EXPLAIN SELECT 1",
+        "EXPLAIN PLAN EXPLAIN SELECT 1",
+        "EXPLAIN AST EXPLAIN SELECT 1",
+        "EXPLAIN PLAN header = 1, SELECT 1",
+        "EXPLAIN UNKNOWN_KIND SELECT 1",
+        "EXPLAIN",
+        "EXPLAIN ;",
+      ]) {
+        expect(validateSql(sql, false, "clickhouse").ok, sql).toBe(false);
+      }
+    });
+
+    it("blocks ClickHouse writes, DDL, SET, SYSTEM, KILL, ATTACH/DETACH/OPTIMIZE, comment-hidden writes, INTO OUTFILE, and multi-statement", () => {
+      for (const sql of [
+        "INSERT INTO events VALUES (1, 'a')",
+        "ALTER TABLE events UPDATE name = 'x' WHERE id = 1",
+        "ALTER TABLE events DELETE WHERE id = 1",
+        "DELETE FROM events WHERE id = 1",
+        "CREATE TABLE t2 (id UInt32) ENGINE = Memory",
+        "DROP TABLE events",
+        "TRUNCATE TABLE events",
+        "RENAME TABLE events TO events2",
+        "SET max_threads = 1",
+        "SET readonly = 0",
+        "SYSTEM RELOAD DICTIONARIES",
+        "KILL QUERY WHERE query_id = '1'",
+        "OPTIMIZE TABLE events FINAL",
+        "ATTACH TABLE events",
+        "DETACH TABLE events",
+        "SELECT * FROM events INTO OUTFILE '/tmp/ch_pwn'",
+        "SELECT * FROM events INTO /* c */ OUTFILE '/tmp/ch_pwn'",
+        "/* comment */ INSERT INTO events VALUES (1, 'a')",
+        "-- comment\nDROP TABLE events",
+        "SELECT 1; DROP TABLE events",
+        "SELECT 1; /* c */ SELECT 2",
+        "SELECT 'unterminated",
+        "FROBNICATE TABLE events",
+      ]) {
+        expect(validateSql(sql, false, "clickhouse").ok, sql).toBe(false);
+      }
     });
   });
 
