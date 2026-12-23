@@ -31,9 +31,37 @@ function getClient(key: string, config: ConnectionConfig): ClickHouseClient {
   return clients.get(key)!;
 }
 
+const EXPLAIN_AST_RE = /^\s*(?:\/\*[\s\S]*?\*\/\s*|--[^\n]*\n\s*)*EXPLAIN\s+AST\b/i;
+
 export async function queryClickHouse(key: string, config: ConnectionConfig, sql: string): Promise<QueryResult> {
   const client = getClient(key, config);
-  const resultSet = await client.query({ query: sql, format: "JSONEachRow" });
+  const readOnlySettings = config.allowWrite ? undefined : { readonly: "1" };
+
+  // ClickHouse attaches @clickhouse/client's appended FORMAT clause to the inner SELECT
+  // of EXPLAIN AST, returning plain text instead of JSONEachRow.
+  if (EXPLAIN_AST_RE.test(sql)) {
+    const resultSet = await client.query({
+      query: sql,
+      format: "TabSeparatedRaw",
+      ...(readOnlySettings ? { clickhouse_settings: readOnlySettings } : {}),
+    });
+    const text = await resultSet.text();
+    const rows = text
+      .split(/\r?\n/)
+      .filter((line) => line.length > 0)
+      .map((explain) => ({ explain }));
+    return {
+      columns: rows.length ? ["explain"] : [],
+      rows,
+      rowCount: rows.length,
+    };
+  }
+
+  const resultSet = await client.query({
+    query: sql,
+    format: "JSONEachRow",
+    ...(readOnlySettings ? { clickhouse_settings: readOnlySettings } : {}),
+  });
   const rows = await resultSet.json<Record<string, unknown>>();
   return {
     columns: rows.length ? Object.keys(rows[0]) : [],
