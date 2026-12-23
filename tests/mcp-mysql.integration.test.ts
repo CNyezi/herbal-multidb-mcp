@@ -253,6 +253,34 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated MySQL", 
     );
     expect(hintRes.isError).toBe(false);
     expect(Number(JSON.parse(hintRes.text).rows[0].n)).toBe(3);
+
+    // Parenthesized queries & EXPLAIN with parenthesized queries
+    const parenUnion = await callQuery("ro-mysql", "(SELECT 1 AS v) UNION ALL (SELECT 2 AS v)");
+    expect(parenUnion.isError, parenUnion.text).toBe(false);
+    expect(JSON.parse(parenUnion.text).rows).toHaveLength(2);
+
+    const expParen = await callQuery("ro-mysql", "EXPLAIN (SELECT 1) UNION ALL (SELECT 2)");
+    expect(expParen.isError, expParen.text).toBe(false);
+    expect(JSON.parse(expParen.text).rows.length).toBeGreaterThan(0);
+
+    const expAnalyzeParen = await callQuery(
+      "ro-mysql",
+      "EXPLAIN ANALYZE (SELECT 1) UNION ALL (SELECT 2)",
+    );
+    expect(expAnalyzeParen.isError, expAnalyzeParen.text).toBe(false);
+
+    // CHECKSUM TABLE is read-only and allowed on MySQL
+    const checksumRes = await callQuery("ro-mysql", "CHECKSUM TABLE items");
+    expect(checksumRes.isError, checksumRes.text).toBe(false);
+    expect(JSON.parse(checksumRes.text).rows).toHaveLength(1);
+
+    const checksumExtRes = await callQuery("ro-mysql", "CHECKSUM TABLE items EXTENDED");
+    expect(checksumExtRes.isError, checksumExtRes.text).toBe(false);
+    expect(JSON.parse(checksumExtRes.text).rows).toHaveLength(1);
+
+    const checksumPluralRes = await callQuery("ro-mysql", "CHECKSUM TABLES items");
+    expect(checksumPluralRes.isError, checksumPluralRes.text).toBe(false);
+    expect(JSON.parse(checksumPluralRes.text).rows).toHaveLength(1);
   });
 
   it("executes full SHOW family and MySQL config/status views", async () => {

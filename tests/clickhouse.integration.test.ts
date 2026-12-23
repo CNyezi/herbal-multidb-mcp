@@ -21,6 +21,8 @@ const shouldRun = Boolean(TEST_PORT);
 describe.skipIf(!shouldRun)("clickhouse real isolated DB read-only guard", () => {
   const SUITE_DB = `herbal_ch_ro_test_driver_${process.pid}`;
   const SUITE_TIMEOUT_USER = `ro_timeout_ch_${process.pid}`;
+  const SUITE_RO1_USER = `ro_fixed1_ch_${process.pid}`;
+  const SUITE_RO1_CONST_USER = `ro_fixed1_const_ch_${process.pid}`;
   let adminClient: ClickHouseClient;
 
   const baseConfig: ConnectionConfig = {
@@ -36,6 +38,18 @@ describe.skipIf(!shouldRun)("clickhouse real isolated DB read-only guard", () =>
     ...baseConfig,
     user: SUITE_TIMEOUT_USER,
     password: "ro_timeout_pass",
+  };
+
+  const ro1Config: ConnectionConfig = {
+    ...baseConfig,
+    user: SUITE_RO1_USER,
+    password: "ro_fixed1_pass",
+  };
+
+  const ro1ConstConfig: ConnectionConfig = {
+    ...baseConfig,
+    user: SUITE_RO1_CONST_USER,
+    password: "ro_fixed1_pass",
   };
 
   async function snapshotRows() {
@@ -102,6 +116,30 @@ describe.skipIf(!shouldRun)("clickhouse real isolated DB read-only guard", () =>
     await adminClient.command({
       query: `GRANT SELECT ON system.numbers TO ${SUITE_TIMEOUT_USER}`,
     });
+
+    await adminClient.command({ query: `DROP USER IF EXISTS ${SUITE_RO1_USER}` });
+    await adminClient.command({
+      query: `
+        CREATE USER ${SUITE_RO1_USER}
+        IDENTIFIED WITH plaintext_password BY 'ro_fixed1_pass'
+        SETTINGS readonly = 1
+      `,
+    });
+    await adminClient.command({
+      query: `GRANT SELECT ON ${SUITE_DB}.* TO ${SUITE_RO1_USER}`,
+    });
+
+    await adminClient.command({ query: `DROP USER IF EXISTS ${SUITE_RO1_CONST_USER}` });
+    await adminClient.command({
+      query: `
+        CREATE USER ${SUITE_RO1_CONST_USER}
+        IDENTIFIED WITH plaintext_password BY 'ro_fixed1_pass'
+        SETTINGS readonly = 1 CONST
+      `,
+    });
+    await adminClient.command({
+      query: `GRANT SELECT ON ${SUITE_DB}.* TO ${SUITE_RO1_CONST_USER}`,
+    });
   });
 
   afterAll(async () => {
@@ -109,11 +147,13 @@ describe.skipIf(!shouldRun)("clickhouse real isolated DB read-only guard", () =>
     if (adminClient) {
       await adminClient.command({ query: `DROP DATABASE IF EXISTS ${SUITE_DB}` });
       await adminClient.command({ query: `DROP USER IF EXISTS ${SUITE_TIMEOUT_USER}` });
+      await adminClient.command({ query: `DROP USER IF EXISTS ${SUITE_RO1_USER}` });
+      await adminClient.command({ query: `DROP USER IF EXISTS ${SUITE_RO1_CONST_USER}` });
       await adminClient.close();
     }
   });
 
-  it("reads synthetic data, lists tables, describes tables, and reports readonly=1", async () => {
+  it("reads synthetic data, lists tables, describes tables, reports readonly=2, and supports fixed readonly=1 accounts", async () => {
     const marker = await queryClickHouse(
       "it:ch-ro",
       baseConfig,
@@ -126,16 +166,47 @@ describe.skipIf(!shouldRun)("clickhouse real isolated DB read-only guard", () =>
       baseConfig,
       "SELECT value FROM system.settings WHERE name = 'readonly'",
     );
-    expect(ro.rows).toEqual([{ value: "1" }]);
+    expect(ro.rows).toEqual([{ value: "2" }]);
+
+    // Per-query SETTINGS work under readonly=2
+    const withThreads = await queryClickHouse(
+      "it:ch-ro",
+      baseConfig,
+      "SELECT 1 AS ok SETTINGS max_threads = 1",
+    );
+    expect(withThreads.rows).toEqual([{ ok: 1 }]);
+    const withTimeout = await queryClickHouse(
+      "it:ch-ro",
+      baseConfig,
+      "SELECT 1 AS ok SETTINGS max_execution_time = 5",
+    );
+    expect(withTimeout.rows).toEqual([{ ok: 1 }]);
 
     const tables = await listTablesClickHouse("it:ch-ro", baseConfig);
     expect(tables).toContain("ro_events");
 
     const desc = await describeTableClickHouse("it:ch-ro", baseConfig, "ro_events");
     expect(desc.rows.map((r) => r.name)).toEqual(["id", "name", "tags"]);
+
+    // Accounts fixed at readonly=1 (plain and CONST) fall back cleanly and still read normally
+    for (const [key, cfg] of [
+      ["it:ch-ro1", ro1Config],
+      ["it:ch-ro1-const", ro1ConstConfig],
+    ] as const) {
+      const m = await queryClickHouse(key, cfg, "SELECT marker FROM ro_guard_marker");
+      expect(m.rows, key).toEqual([{ marker: EXPECTED_MARKER }]);
+      const roVal = await queryClickHouse(
+        key,
+        cfg,
+        "SELECT value FROM system.settings WHERE name = 'readonly'",
+      );
+      expect(roVal.rows, key).toEqual([{ value: "1" }]);
+      const roTables = await listTablesClickHouse(key, cfg);
+      expect(roTables, key).toContain("ro_events");
+    }
   });
 
-  it("enforces readonly=1 against writes and inline SETTINGS readonly=0 without changing data", async () => {
+  it("enforces readonly=2 against writes and inline SETTINGS readonly=0 without changing data", async () => {
     const before = await snapshotRows();
 
     for (const sql of [
@@ -147,7 +218,6 @@ describe.skipIf(!shouldRun)("clickhouse real isolated DB read-only guard", () =>
       "ALTER TABLE ro_events DELETE WHERE id = 1",
       "SELECT 1 SETTINGS readonly = 0",
       "INSERT INTO ro_events SETTINGS readonly = 0 VALUES (3, 'bad', [])",
-      "SELECT 1 SETTINGS max_threads = 1",
     ]) {
       await expect(queryClickHouse("it:ch-ro", baseConfig, sql)).rejects.toMatchObject({
         code: "164",
@@ -209,7 +279,7 @@ describe.skipIf(!shouldRun)("clickhouse real isolated DB read-only guard", () =>
     ]);
 
     expect(results).toEqual([
-      { kind: "ro-setting", val: "1" },
+      { kind: "ro-setting", val: "2" },
       { kind: "rw-setting", val: "0" },
       { kind: "ro-write", ok: false, code: "164" },
       { kind: "rw-settings", ok: true },

@@ -29,6 +29,7 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated ClickHou
   const SUITE_DB = `herbal_ch_ro_test_mcp_${process.pid}`;
   const SUITE_NOPRIV_USER = `ro_nopriv_ch_${process.pid}`;
   const SUITE_TIMEOUT_USER = `ro_timeout_ch_mcp_${process.pid}`;
+  const SUITE_RO1_USER = `ro_fixed1_ch_mcp_${process.pid}`;
   let adminClient: ClickHouseClient;
   let tmpHome = "";
   let client: Client;
@@ -121,6 +122,18 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated ClickHou
       query: `GRANT SELECT ON system.numbers TO ${SUITE_TIMEOUT_USER}`,
     });
 
+    await adminClient.command({ query: `DROP USER IF EXISTS ${SUITE_RO1_USER}` });
+    await adminClient.command({
+      query: `
+        CREATE USER ${SUITE_RO1_USER}
+        IDENTIFIED WITH plaintext_password BY 'ro_fixed1_pass'
+        SETTINGS readonly = 1 READONLY
+      `,
+    });
+    await adminClient.command({
+      query: `GRANT SELECT ON ${SUITE_DB}.* TO ${SUITE_RO1_USER}`,
+    });
+
     tmpHome = mkdtempSync(path.join(os.tmpdir(), "herbal-mcp-ch-it-"));
     const cfgDir = path.join(tmpHome, ".config", "db-mcp");
     mkdirSync(cfgDir, { recursive: true });
@@ -161,6 +174,14 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated ClickHou
         user: ${SUITE_TIMEOUT_USER}
         password: ro_timeout_pass
         allowWrite: false
+      ro1-ch:
+        type: clickhouse
+        host: ${TEST_HOST}
+        port: ${TEST_PORT}
+        database: ${SUITE_DB}
+        user: ${SUITE_RO1_USER}
+        password: ro_fixed1_pass
+        allowWrite: false
 `,
       { mode: 0o600 },
     );
@@ -182,6 +203,7 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated ClickHou
         await adminClient.command({ query: `DROP DATABASE IF EXISTS ${SUITE_DB}` });
         await adminClient.command({ query: `DROP USER IF EXISTS ${SUITE_NOPRIV_USER}` });
         await adminClient.command({ query: `DROP USER IF EXISTS ${SUITE_TIMEOUT_USER}` });
+        await adminClient.command({ query: `DROP USER IF EXISTS ${SUITE_RO1_USER}` });
         await adminClient.close();
       }
     } finally {
@@ -241,8 +263,41 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated ClickHou
       const rows = JSON.parse(res.text).rows as Array<{ name: string; value: string }>;
       expect(rows.length, sql).toBeGreaterThan(0);
       const roRow = rows.find((r) => r.name === "readonly");
-      expect(roRow?.value, sql).toBe("1");
+      expect(roRow?.value, sql).toBe("2");
     }
+
+    // Parenthesized queries and per-query SETTINGS under readonly=2
+    const parenUnion = await callQuery("ro-ch", "(SELECT 1 AS v) UNION ALL (SELECT 2 AS v)");
+    expect(parenUnion.isError, parenUnion.text).toBe(false);
+    expect(JSON.parse(parenUnion.text).rows).toHaveLength(2);
+
+    const withThreads = await callQuery("ro-ch", "SELECT 1 AS ok SETTINGS max_threads = 1");
+    expect(withThreads.isError, withThreads.text).toBe(false);
+    expect(JSON.parse(withThreads.text).rows).toEqual([{ ok: 1 }]);
+
+    const withExecTime = await callQuery("ro-ch", "SELECT 1 AS ok SETTINGS max_execution_time = 5");
+    expect(withExecTime.isError, withExecTime.text).toBe(false);
+    expect(JSON.parse(withExecTime.text).rows).toEqual([{ ok: 1 }]);
+
+    // Account fixed at readonly=1 still queries normally via MCP
+    const ro1Select = await callQuery("ro1-ch", "SELECT count() AS n FROM events");
+    expect(ro1Select.isError, ro1Select.text).toBe(false);
+    expect(Number(JSON.parse(ro1Select.text).rows[0].n)).toBe(3);
+
+    const ro1Setting = await callQuery(
+      "ro1-ch",
+      "SELECT value FROM system.settings WHERE name = 'readonly'",
+    );
+    expect(ro1Setting.isError, ro1Setting.text).toBe(false);
+    expect(JSON.parse(ro1Setting.text).rows).toEqual([{ value: "1" }]);
+
+    const ro1ShowSettings = await callQuery("ro1-ch", "SHOW SETTINGS");
+    expect(ro1ShowSettings.isError, ro1ShowSettings.text).toBe(false);
+    expect(JSON.parse(ro1ShowSettings.text).rows.length).toBeGreaterThan(0);
+
+    const ro1ExplainAst = await callQuery("ro1-ch", "EXPLAIN AST SELECT 1");
+    expect(ro1ExplainAst.isError, ro1ExplainAst.text).toBe(false);
+    expect(JSON.parse(ro1ExplainAst.text).rows.length).toBeGreaterThan(0);
 
     for (const sql of [
       "SHOW TABLES",
@@ -269,7 +324,7 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated ClickHou
       "ro-ch",
       "SELECT value FROM system.settings WHERE name = 'readonly'",
     );
-    expect(JSON.parse(roSetting.text).rows).toEqual([{ value: "1" }]);
+    expect(JSON.parse(roSetting.text).rows).toEqual([{ value: "2" }]);
   });
 
   it("executes all ClickHouse EXPLAIN types and preserves native DB permission errors", async () => {
@@ -282,6 +337,9 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated ClickHou
       "EXPLAIN PIPELINE SELECT * FROM events",
       "EXPLAIN ESTIMATE SELECT * FROM events",
       "EXPLAIN PLAN WITH c AS (SELECT id FROM events) SELECT count() FROM c",
+      "EXPLAIN (SELECT 1) UNION ALL (SELECT 2)",
+      "EXPLAIN PLAN (SELECT 1) UNION ALL (SELECT 2)",
+      "EXPLAIN AST (SELECT 1) UNION ALL (SELECT 2)",
     ]) {
       const res = await callQuery("ro-ch", sql);
       expect(res.isError, `${sql}: ${res.text}`).toBe(false);
@@ -321,6 +379,8 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated ClickHou
       "SELECT * FROM events INTO OUTFILE '/tmp/herbal_ch_pwn'",
       "SELECT * FROM events INTO /* c */ OUTFILE '/tmp/herbal_ch_pwn'",
       "EXPLAIN INSERT INTO events VALUES (4, 'bad', [])",
+      "EXPLAIN (INSERT INTO events VALUES (4, 'bad', []))",
+      "(INSERT INTO events VALUES (4, 'bad', []))",
       "EXPLAIN EXPLAIN SELECT * FROM events",
       "SELECT 1; DROP TABLE events",
     ]) {
@@ -329,11 +389,10 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated ClickHou
       expect(res.text, sql).toMatch(/^BLOCKED:/);
     }
 
-    // DB-blocked by readonly=1: WITH containing actual INSERT, and inline SETTINGS bypasses
+    // DB-blocked by readonly=2: WITH containing actual INSERT, and inline SETTINGS readonly=0 bypasses
     for (const sql of [
       "WITH c AS (SELECT 4 AS id, 'cte-bad' AS name, [] AS tags) INSERT INTO events SELECT * FROM c",
       "SELECT 1 SETTINGS readonly = 0",
-      "SELECT 1 SETTINGS max_threads = 1",
       "WITH (SELECT 1) AS x SELECT x SETTINGS readonly = 0",
     ]) {
       const res = await callQuery("ro-ch", sql);
@@ -378,7 +437,7 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated ClickHou
       callQuery("ro-ch", "SHOW TABLES"),
     ]);
 
-    expect(JSON.parse(concurrent[0].text).rows).toEqual([{ value: "1" }]);
+    expect(JSON.parse(concurrent[0].text).rows).toEqual([{ value: "2" }]);
     expect(JSON.parse(concurrent[1].text).rows).toEqual([{ value: "0" }]);
     expect(concurrent[2].isError).toBe(true);
     expect(concurrent[2].text).toMatch(/readonly mode/i);

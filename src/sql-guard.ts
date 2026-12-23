@@ -643,11 +643,32 @@ function parsePgExplainBool(tok: Token): boolean | null {
   return null;
 }
 
+function skipLeadingParens(tokens: Token[], idx: number): number {
+  let j = idx;
+  while (j < tokens.length && tokens[j].kind === "punct" && tokens[j].value === "(") {
+    j += 1;
+  }
+  return j;
+}
+
+function isParenthesizedQueryStart(tokens: Token[], idx: number, starters: Set<string>): boolean {
+  const j = skipLeadingParens(tokens, idx);
+  if (j === idx || j >= tokens.length || tokens[j].kind !== "word") {
+    return false;
+  }
+  return starters.has(tokens[j].value.toUpperCase());
+}
+
 function validatePgExplain(tokens: Token[]): ValidationResult {
   let idx = 1;
   let isAnalyze = false;
 
-  if (idx < tokens.length && tokens[idx].kind === "punct" && tokens[idx].value === "(") {
+  if (
+    idx < tokens.length &&
+    tokens[idx].kind === "punct" &&
+    tokens[idx].value === "(" &&
+    !isParenthesizedQueryStart(tokens, idx, QUERY_STARTERS)
+  ) {
     idx += 1;
     // Empty option list EXPLAIN () is invalid
     if (idx >= tokens.length || (tokens[idx].kind === "punct" && tokens[idx].value === ")")) {
@@ -728,7 +749,9 @@ function validatePgExplain(tokens: Token[]): ValidationResult {
     }
   }
 
-  const stmtTok = tokens[idx];
+  const afterParens = skipLeadingParens(tokens, idx);
+  const hadLeadingParen = afterParens > idx;
+  const stmtTok = tokens[afterParens];
   if (!stmtTok || stmtTok.kind !== "word") {
     return { ok: false, reason: PG_SYNTAX_ERR };
   }
@@ -737,7 +760,7 @@ function validatePgExplain(tokens: Token[]): ValidationResult {
     return { ok: false, reason: PG_SYNTAX_ERR };
   }
 
-  const allowed = isAnalyze ? QUERY_STARTERS : PG_PLAIN_EXPLAIN_STARTERS;
+  const allowed = isAnalyze || hadLeadingParen ? QUERY_STARTERS : PG_PLAIN_EXPLAIN_STARTERS;
   if (allowed.has(stmtHead)) {
     return { ok: true };
   }
@@ -795,7 +818,9 @@ function validateMysqlExplain(tokens: Token[]): ValidationResult {
     return { ok: false, reason: MYSQL_SYNTAX_ERR };
   }
 
-  const stmtTok = tokens[idx];
+  const afterParens = skipLeadingParens(tokens, idx);
+  const hadLeadingParen = afterParens > idx;
+  const stmtTok = tokens[afterParens];
   if (!stmtTok || stmtTok.kind !== "word") {
     return { ok: false, reason: MYSQL_SYNTAX_ERR };
   }
@@ -804,7 +829,7 @@ function validateMysqlExplain(tokens: Token[]): ValidationResult {
     return { ok: false, reason: MYSQL_SYNTAX_ERR };
   }
 
-  const allowed = isAnalyze ? QUERY_STARTERS : MYSQL_PLAIN_EXPLAIN_STARTERS;
+  const allowed = isAnalyze || hadLeadingParen ? QUERY_STARTERS : MYSQL_PLAIN_EXPLAIN_STARTERS;
   if (allowed.has(stmtHead)) {
     return { ok: true };
   }
@@ -822,6 +847,9 @@ function validateMysqlDescribe(tokens: Token[]): ValidationResult {
   const next = tokens[1];
   if (!next) {
     return { ok: false, reason: MYSQL_SYNTAX_ERR };
+  }
+  if (next.kind === "punct" && next.value === "(") {
+    return validateMysqlExplain(tokens);
   }
   if (next.kind === "word") {
     const up = next.value.toUpperCase();
@@ -844,61 +872,65 @@ function validateMysqlDescribe(tokens: Token[]): ValidationResult {
 function validateClickHouseExplain(tokens: Token[]): ValidationResult {
   let idx = 1;
   const next = tokens[idx];
-  if (!next || next.kind !== "word") {
+  if (!next) {
     return { ok: false, reason: MYSQL_SYNTAX_ERR };
   }
-  const up = next.value.toUpperCase();
 
-  // EXPLAIN CURRENT TRANSACTION (standalone read-only inspection)
-  if (
-    up === "CURRENT" &&
-    tokens[idx + 1]?.kind === "word" &&
-    tokens[idx + 1].value.toUpperCase() === "TRANSACTION" &&
-    idx + 2 === tokens.length
-  ) {
-    return { ok: true };
-  }
+  if (next.kind === "word") {
+    const up = next.value.toUpperCase();
 
-  // Optional ClickHouse EXPLAIN type: AST | SYNTAX | PLAN | PIPELINE | ESTIMATE | QUERY TREE
-  if (CH_EXPLAIN_KINDS.has(up)) {
-    idx += 1;
-  } else if (
-    up === "QUERY" &&
-    tokens[idx + 1]?.kind === "word" &&
-    tokens[idx + 1].value.toUpperCase() === "TREE"
-  ) {
-    idx += 2;
-  }
-
-  // Optional comma-separated setting = value list (e.g. header = 1, actions = 1)
-  while (
-    idx + 2 < tokens.length &&
-    tokens[idx].kind === "word" &&
-    tokens[idx + 1].kind === "punct" &&
-    tokens[idx + 1].value === "="
-  ) {
-    const valTok = tokens[idx + 2];
-    if (valTok.kind !== "word" && valTok.kind !== "number" && valTok.kind !== "string") {
-      return { ok: false, reason: MYSQL_SYNTAX_ERR };
+    // EXPLAIN CURRENT TRANSACTION (standalone read-only inspection)
+    if (
+      up === "CURRENT" &&
+      tokens[idx + 1]?.kind === "word" &&
+      tokens[idx + 1].value.toUpperCase() === "TRANSACTION" &&
+      idx + 2 === tokens.length
+    ) {
+      return { ok: true };
     }
-    idx += 3;
-    if (tokens[idx]?.kind === "punct" && tokens[idx].value === ",") {
+
+    // Optional ClickHouse EXPLAIN type: AST | SYNTAX | PLAN | PIPELINE | ESTIMATE | QUERY TREE
+    if (CH_EXPLAIN_KINDS.has(up)) {
       idx += 1;
-      // Reject trailing comma not followed by another key = value setting
-      if (
-        idx + 2 >= tokens.length ||
-        tokens[idx].kind !== "word" ||
-        tokens[idx + 1].kind !== "punct" ||
-        tokens[idx + 1].value !== "="
-      ) {
+    } else if (
+      up === "QUERY" &&
+      tokens[idx + 1]?.kind === "word" &&
+      tokens[idx + 1].value.toUpperCase() === "TREE"
+    ) {
+      idx += 2;
+    }
+
+    // Optional comma-separated setting = value list (e.g. header = 1, actions = 1)
+    while (
+      idx + 2 < tokens.length &&
+      tokens[idx].kind === "word" &&
+      tokens[idx + 1].kind === "punct" &&
+      tokens[idx + 1].value === "="
+    ) {
+      const valTok = tokens[idx + 2];
+      if (valTok.kind !== "word" && valTok.kind !== "number" && valTok.kind !== "string") {
         return { ok: false, reason: MYSQL_SYNTAX_ERR };
       }
-    } else {
-      break;
+      idx += 3;
+      if (tokens[idx]?.kind === "punct" && tokens[idx].value === ",") {
+        idx += 1;
+        // Reject trailing comma not followed by another key = value setting
+        if (
+          idx + 2 >= tokens.length ||
+          tokens[idx].kind !== "word" ||
+          tokens[idx + 1].kind !== "punct" ||
+          tokens[idx + 1].value !== "="
+        ) {
+          return { ok: false, reason: MYSQL_SYNTAX_ERR };
+        }
+      } else {
+        break;
+      }
     }
   }
 
-  const stmtTok = tokens[idx];
+  const afterParens = skipLeadingParens(tokens, idx);
+  const stmtTok = tokens[afterParens];
   if (!stmtTok || stmtTok.kind !== "word") {
     return { ok: false, reason: MYSQL_SYNTAX_ERR };
   }
@@ -957,7 +989,29 @@ function validateReadOnlyByDialect(sql: string, dialect: "postgres" | "mysql" | 
     }
   }
 
+  // Parenthesized queries: e.g. (SELECT 1) UNION ALL (SELECT 2)
+  // After stripping leading parentheses, the inner statement must still be a read-only query.
   const first = tokens[0];
+  if (first.kind === "punct" && first.value === "(") {
+    const afterParens = skipLeadingParens(tokens, 0);
+    const innerTok = tokens[afterParens];
+    if (!innerTok || innerTok.kind !== "word") {
+      return { ok: false, reason: syntaxErr };
+    }
+    const innerHead = innerTok.value.toUpperCase();
+    const allowedParenStarters = dialect === "clickhouse" ? CH_EXPLAIN_STARTERS : QUERY_STARTERS;
+    if (allowedParenStarters.has(innerHead)) {
+      return { ok: true };
+    }
+    if (BLOCKED_STATEMENT_KEYWORDS.has(innerHead)) {
+      return {
+        ok: false,
+        reason: `Statement type "${innerHead.toLowerCase()}" is not allowed. Only SELECT, SHOW, DESCRIBE, EXPLAIN are permitted. Set allowWrite: true in config to enable write operations.`,
+      };
+    }
+    return { ok: false, reason: syntaxErr };
+  }
+
   if (first.kind !== "word") {
     return { ok: false, reason: syntaxErr };
   }
@@ -973,6 +1027,19 @@ function validateReadOnlyByDialect(sql: string, dialect: "postgres" | "mysql" | 
   }
   if (dialect === "mysql" && (head === "DESC" || head === "DESCRIBE")) {
     return validateMysqlDescribe(tokens);
+  }
+  if (dialect === "mysql" && head === "CHECKSUM") {
+    const next = tokens[1];
+    const tbl = tokens[2];
+    const nextUp = next?.kind === "word" ? next.value.toUpperCase() : "";
+    if (
+      (nextUp === "TABLE" || nextUp === "TABLES") &&
+      tbl &&
+      (tbl.kind === "word" || tbl.kind === "quoted_ident")
+    ) {
+      return { ok: true };
+    }
+    return { ok: false, reason: syntaxErr };
   }
   if (dialect === "clickhouse" && (head === "DESC" || head === "DESCRIBE" || head === "EXISTS")) {
     if (tokens.length < 2) {

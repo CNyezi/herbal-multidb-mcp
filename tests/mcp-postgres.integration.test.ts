@@ -484,6 +484,26 @@ describe.skipIf(!shouldRun)("MCP query tool end-to-end against isolated PostgreS
     const locks = await callQuery("ro-pg", "SELECT locktype, mode FROM pg_locks LIMIT 5");
     expect(locks.isError).toBe(false);
     expect(JSON.parse(locks.text).rows.length).toBeGreaterThan(0);
+
+    // Parenthesized queries & EXPLAIN with parenthesized queries
+    const parenUnion = await callQuery("ro-pg", "(SELECT 1 AS v) UNION ALL (SELECT 2 AS v)");
+    expect(parenUnion.isError, parenUnion.text).toBe(false);
+    expect(JSON.parse(parenUnion.text).rows).toEqual([{ v: 1 }, { v: 2 }]);
+
+    const expParen = await callQuery("ro-pg", "EXPLAIN (SELECT 1) UNION ALL (SELECT 2)");
+    expect(expParen.isError, expParen.text).toBe(false);
+    expect(JSON.parse(expParen.text).columns).toEqual(["QUERY PLAN"]);
+
+    const expAnalyzeParen = await callQuery(
+      "ro-pg",
+      "EXPLAIN (ANALYZE, FORMAT JSON) (SELECT 1) UNION ALL (SELECT 2)",
+    );
+    expect(expAnalyzeParen.isError, expAnalyzeParen.text).toBe(false);
+
+    const badParen = await callQuery("ro-pg", "(INSERT INTO admin.admin_roles (name) VALUES ('bad'))");
+    expect(badParen.isError).toBe(true);
+    expect(badParen.text).toMatch(/^BLOCKED:/);
+
     expect(await countIdleInTx()).toBe(0);
   });
 

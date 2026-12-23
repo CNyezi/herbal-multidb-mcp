@@ -197,11 +197,19 @@ describe("validateSql", () => {
         "EXPLAIN ANALYZE WITH c AS (SELECT 1) SELECT * FROM c",
         "EXPLAIN ANALYZE VALUES (1, 'a')",
         "EXPLAIN ANALYZE TABLE admin.admin_roles",
+        "EXPLAIN (SELECT 1) UNION ALL (SELECT 2)",
+        "EXPLAIN ((SELECT 1) UNION ALL (SELECT 2))",
+        "EXPLAIN (ANALYZE, BUFFERS) (SELECT 1) UNION ALL (SELECT 2)",
+        "EXPLAIN ANALYZE (SELECT 1) UNION ALL (SELECT 2)",
+        "EXPLAIN VERBOSE (SELECT 1) UNION ALL (SELECT 2)",
+        "EXPLAIN (WITH c AS (SELECT 1) SELECT * FROM c)",
+        "EXPLAIN (VALUES (1, 'a'))",
+        "EXPLAIN (TABLE admin.admin_roles) LIMIT 1",
       ]) {
         expect(validateSql(sql, false, "postgres"), sql).toEqual({ ok: true });
       }
 
-      // Rejected EXPLAIN ANALYZE with DML/DDL and plain EXPLAIN with DDL/SHOW
+      // Rejected EXPLAIN ANALYZE with DML/DDL, parenthesized DML, and plain EXPLAIN with DDL/SHOW
       for (const sql of [
         "EXPLAIN ANALYZE INSERT INTO admin.admin_roles (name) VALUES ('x')",
         "EXPLAIN ANALYZE UPDATE admin.admin_roles SET name = 'x' WHERE id = 1",
@@ -211,6 +219,11 @@ describe("validateSql", () => {
         "EXPLAIN (ANALYZE ON) DELETE FROM admin.admin_roles WHERE id = 1",
         "EXPLAIN (ANALYSE TRUE) UPDATE admin.admin_roles SET name = 'x'",
         "EXPLAIN (ANALYZE 1) CREATE TABLE t_copy AS SELECT 1",
+        "EXPLAIN (ANALYZE) (INSERT INTO admin.admin_roles (name) VALUES ('x'))",
+        "EXPLAIN (ANALYZE FALSE) (INSERT INTO admin.admin_roles (name) VALUES ('x'))",
+        "EXPLAIN (INSERT INTO admin.admin_roles (name) VALUES ('x'))",
+        "EXPLAIN (DROP TABLE admin.admin_roles)",
+        "EXPLAIN (SHOW work_mem)",
         "EXPLAIN DROP TABLE admin.admin_roles",
         "EXPLAIN TRUNCATE TABLE admin.admin_roles",
         "EXPLAIN CREATE TABLE t_copy AS SELECT 1",
@@ -265,8 +278,25 @@ describe("validateSql", () => {
         "SELECT locktype, mode FROM pg_locks LIMIT 5",
         "/* leading comment */ SELECT '; not multi'",
         "-- leading comment\nSELECT $$a; b$$ AS s",
+        "(SELECT 1) UNION ALL (SELECT 2)",
+        "((SELECT 1))",
+        "(WITH c AS (SELECT 1) SELECT * FROM c)",
+        "(VALUES (1, 'a')) UNION ALL (VALUES (2, 'b'))",
+        "(TABLE admin.admin_roles) LIMIT 2",
       ]) {
         expect(validateSql(sql, false, "postgres"), sql).toEqual({ ok: true });
+      }
+
+      for (const sql of [
+        "()",
+        "(( ))",
+        "(INSERT INTO admin.admin_roles (name) VALUES ('x'))",
+        "(DELETE FROM admin.admin_roles WHERE id = 1)",
+        "(SHOW ALL)",
+        "(EXPLAIN SELECT 1)",
+        "CHECKSUM TABLE admin.admin_roles",
+      ]) {
+        expect(validateSql(sql, false, "postgres").ok, sql).toBe(false);
       }
     });
 
@@ -368,8 +398,21 @@ describe("validateSql", () => {
         "SELECT database, name FROM system.tables LIMIT 5",
         "/* leading comment */ SELECT '; not multi' AS s",
         "-- leading comment\nSELECT 1;",
+        "(SELECT 1) UNION ALL (SELECT 2)",
+        "((SELECT 1))",
+        "(WITH c AS (SELECT 1) SELECT * FROM c)",
       ]) {
         expect(validateSql(sql, false, "clickhouse"), sql).toEqual({ ok: true });
+      }
+
+      for (const sql of [
+        "()",
+        "(INSERT INTO events VALUES (1, 'a', []))",
+        "(SHOW TABLES)",
+        "(EXPLAIN SELECT 1)",
+        "CHECKSUM TABLE events",
+      ]) {
+        expect(validateSql(sql, false, "clickhouse").ok, sql).toBe(false);
       }
     });
 
@@ -385,12 +428,21 @@ describe("validateSql", () => {
         "EXPLAIN ESTIMATE SELECT * FROM events",
         "EXPLAIN PLAN WITH c AS (SELECT 1) SELECT * FROM c",
         "EXPLAIN CURRENT TRANSACTION",
+        "EXPLAIN (SELECT 1) UNION ALL (SELECT 2)",
+        "EXPLAIN ((SELECT 1))",
+        "EXPLAIN PLAN (SELECT 1) UNION ALL (SELECT 2)",
+        "EXPLAIN PLAN header = 1 (SELECT 1) UNION ALL (SELECT 2)",
+        "EXPLAIN AST (SELECT 1) UNION ALL (SELECT 2)",
       ]) {
         expect(validateSql(sql, false, "clickhouse"), sql).toEqual({ ok: true });
       }
 
       for (const sql of [
         "EXPLAIN INSERT INTO events VALUES (1)",
+        "EXPLAIN (INSERT INTO events VALUES (1))",
+        "EXPLAIN PLAN (DROP TABLE events)",
+        "EXPLAIN ()",
+        "EXPLAIN (SHOW TABLES)",
         "EXPLAIN DROP TABLE events",
         "EXPLAIN CREATE TABLE t (id UInt32) ENGINE = Memory",
         "EXPLAIN ALTER TABLE events DELETE WHERE id = 1",
@@ -503,8 +555,29 @@ describe("validateSql", () => {
         "SELECT * FROM sys.version",
         "/* comment */ SELECT '; not multi' AS s",
         "# hash comment\nSELECT '/*! not executable comment */' AS s",
+        "(SELECT 1) UNION ALL (SELECT 2)",
+        "((SELECT 1))",
+        "(WITH c AS (SELECT 1) SELECT * FROM c)",
+        "(TABLE users) LIMIT 2",
+        "CHECKSUM TABLE users",
+        "CHECKSUM TABLES users",
+        "CHECKSUM TABLE `users`",
+        "CHECKSUM TABLE db.users, orders QUICK",
+        "CHECKSUM TABLE users EXTENDED",
       ]) {
         expect(validateSql(sql, false, "mysql"), sql).toEqual({ ok: true });
+      }
+
+      for (const sql of [
+        "()",
+        "(INSERT INTO users (name) VALUES ('x'))",
+        "(SHOW TABLES)",
+        "(CHECKSUM TABLE users)",
+        "CHECKSUM",
+        "CHECKSUM TABLE",
+        "CHECKSUM FOO users",
+      ]) {
+        expect(validateSql(sql, false, "mysql").ok, sql).toBe(false);
       }
     });
 
@@ -522,6 +595,11 @@ describe("validateSql", () => {
         "EXPLAIN ANALYZE WITH c AS (SELECT 1) SELECT * FROM c",
         "EXPLAIN FOR CONNECTION 42",
         "EXPLAIN FORMAT=JSON FOR CONNECTION 42",
+        "EXPLAIN (SELECT 1) UNION ALL (SELECT 2)",
+        "EXPLAIN ((SELECT 1))",
+        "EXPLAIN FORMAT=JSON (SELECT 1) UNION ALL (SELECT 2)",
+        "EXPLAIN ANALYZE (SELECT 1) UNION ALL (SELECT 2)",
+        "DESCRIBE (SELECT 1) UNION ALL (SELECT 2)",
       ]) {
         expect(validateSql(sql, false, "mysql"), sql).toEqual({ ok: true });
       }
@@ -531,6 +609,11 @@ describe("validateSql", () => {
         "EXPLAIN ANALYZE UPDATE users SET name = 'b' WHERE id = 1",
         "EXPLAIN ANALYZE DELETE FROM users WHERE id = 1",
         "EXPLAIN ANALYZE CREATE TABLE t_copy AS SELECT 1",
+        "EXPLAIN (INSERT INTO users (name) VALUES ('a'))",
+        "EXPLAIN ANALYZE (DELETE FROM users WHERE id = 1)",
+        "EXPLAIN ()",
+        "DESCRIBE (DROP TABLE users)",
+        "DESCRIBE ()",
         "EXPLAIN CREATE TABLE t_copy AS SELECT 1",
         "EXPLAIN DROP TABLE users",
         "EXPLAIN EXPLAIN SELECT 1",

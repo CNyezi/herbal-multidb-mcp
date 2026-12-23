@@ -4,6 +4,7 @@ import type { ConnectionConfig } from "../src/types.js";
 const clientOpts: Array<Record<string, unknown>> = [];
 const queryCalls: Array<Record<string, unknown>> = [];
 let nextQueryError: Error | null = null;
+let onQueryMock: ((params: Record<string, unknown>) => Promise<void> | void) | null = null;
 let nextTextResult = "SelectWithUnionQuery (children 1)\n  SelectQuery";
 
 vi.mock("@clickhouse/client", () => ({
@@ -12,6 +13,9 @@ vi.mock("@clickhouse/client", () => ({
     return {
       query: async (params: Record<string, unknown>) => {
         queryCalls.push(params);
+        if (onQueryMock) {
+          await onQueryMock(params);
+        }
         if (nextQueryError) {
           const err = nextQueryError;
           nextQueryError = null;
@@ -41,6 +45,7 @@ describe("clickhouse TLS wiring", () => {
     clientOpts.length = 0;
     queryCalls.length = 0;
     nextQueryError = null;
+    onQueryMock = null;
     await closeClickHousePools();
   });
 
@@ -75,34 +80,78 @@ describe("clickhouse read-only guard", () => {
     clientOpts.length = 0;
     queryCalls.length = 0;
     nextQueryError = null;
+    onQueryMock = null;
     await closeClickHousePools();
   });
 
-  it("enforces clickhouse_settings.readonly = '1' on every read-only query, listTables, and describeTable", async () => {
+  it("enforces clickhouse_settings.readonly = '2' on every read-only query, listTables, and describeTable", async () => {
     await queryClickHouse("test:ch-ro", baseConfig, "SELECT 1");
     await listTablesClickHouse("test:ch-ro", baseConfig);
     await describeTableClickHouse("test:ch-ro", baseConfig, "events");
 
     expect(queryCalls).toHaveLength(3);
     for (const call of queryCalls) {
-      expect(call.clickhouse_settings).toEqual({ readonly: "1" });
+      expect(call.clickhouse_settings).toEqual({ readonly: "2" });
     }
   });
 
-  it("does not retry or downgrade when read-only query fails", async () => {
-    nextQueryError = new Error("Cannot execute query in readonly mode.");
+  it("does not retry or downgrade when a write query fails in readonly mode", async () => {
+    nextQueryError = Object.assign(new Error("Cannot execute query in readonly mode."), {
+      code: "164",
+    });
     await expect(
       queryClickHouse("test:ch-ro-fail", baseConfig, "INSERT INTO t VALUES (1)"),
     ).rejects.toThrow("readonly mode");
     expect(queryCalls).toHaveLength(1);
-    expect(queryCalls[0].clickhouse_settings).toEqual({ readonly: "1" });
+    expect(queryCalls[0].clickhouse_settings).toEqual({ readonly: "2" });
   });
 
-  it("uses TabSeparatedRaw and readonly='1' for EXPLAIN AST and returns structured explain rows", async () => {
+  it("falls back to readonly='1' and caches it when the server account is fixed at readonly=1", async () => {
+    onQueryMock = (params) => {
+      const ro = (params.clickhouse_settings as { readonly?: string } | undefined)?.readonly;
+      if (ro === "2") {
+        throw Object.assign(new Error("Cannot modify 'readonly' setting in readonly mode."), {
+          code: "164",
+        });
+      }
+    };
+
+    const res1 = await queryClickHouse("test:ch-ro-fixed", baseConfig, "SELECT 1");
+    expect(res1.rows).toEqual([{ ok: 1 }]);
+    const res2 = await queryClickHouse("test:ch-ro-fixed", baseConfig, "SELECT 2");
+    expect(res2.rows).toEqual([{ ok: 1 }]);
+
+    expect(queryCalls.map((c) => c.clickhouse_settings)).toEqual([
+      { readonly: "2" },
+      { readonly: "1" },
+      { readonly: "1" },
+    ]);
+  });
+
+  it("never drops readonly protection when user SQL attempts SETTINGS readonly=0", async () => {
+    onQueryMock = (params) => {
+      const ro = (params.clickhouse_settings as { readonly?: string } | undefined)?.readonly;
+      if (ro === "2" || ro === "1") {
+        throw Object.assign(new Error("Cannot modify 'readonly' setting in readonly mode."), {
+          code: "164",
+        });
+      }
+    };
+
+    await expect(
+      queryClickHouse("test:ch-ro-bypass", baseConfig, "SELECT 1 SETTINGS readonly = 0"),
+    ).rejects.toThrow("Cannot modify 'readonly'");
+    expect(queryCalls.map((c) => c.clickhouse_settings)).toEqual([
+      { readonly: "2" },
+      { readonly: "1" },
+    ]);
+  });
+
+  it("uses TabSeparatedRaw and readonly='2' for EXPLAIN AST and returns structured explain rows", async () => {
     nextTextResult = "SelectWithUnionQuery (children 1)\n  SelectQuery\n";
     const res = await queryClickHouse("test:ch-ast", baseConfig, "EXPLAIN AST SELECT 1");
     expect(queryCalls[0].format).toBe("TabSeparatedRaw");
-    expect(queryCalls[0].clickhouse_settings).toEqual({ readonly: "1" });
+    expect(queryCalls[0].clickhouse_settings).toEqual({ readonly: "2" });
     expect(res).toEqual({
       columns: ["explain"],
       rows: [
@@ -134,7 +183,7 @@ describe("clickhouse read-only guard", () => {
       "SHOW SETTINGS",
     ]);
     for (let i = 0; i < 7; i++) {
-      expect(queryCalls[i].clickhouse_settings).toEqual({ readonly: "1" });
+      expect(queryCalls[i].clickhouse_settings).toEqual({ readonly: "2" });
     }
     expect(queryCalls[7].clickhouse_settings).toBeUndefined();
   });
